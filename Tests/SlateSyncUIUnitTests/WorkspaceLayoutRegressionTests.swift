@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SlateSyncDomain
 @testable import SlateSyncUI
 import SwiftUI
@@ -143,7 +144,17 @@ final class WorkspaceLayoutRegressionTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(visible.result.width, 0)
             XCTAssertLessThanOrEqual(visible.original.maxX, bounds.maxX)
             XCTAssertLessThanOrEqual(visible.original.width, 420)
-            if width < 900 { XCTAssertEqual(visible.result, bounds, "Narrow comparison overlays the editor") }
+            // Between hidden and shown, an inline preview must share one edge
+            // with the editor. A narrow preview slides over a stationary editor.
+            for progress: CGFloat in [0, 0.5, 1] {
+                let frames = WorkspaceResultLayout.frames(in: bounds, originalProgress: progress)
+                XCTAssertEqual(frames.result.maxX, bounds.maxX, accuracy: 0.001)
+                if width < 900 {
+                    XCTAssertEqual(frames.result, bounds)
+                } else {
+                    XCTAssertEqual(frames.result.minX, frames.original.maxX, accuracy: 0.001)
+                }
+            }
         }
     }
 
@@ -240,14 +251,25 @@ final class WorkspaceLayoutRegressionTests: XCTestCase {
     func testPreviewReplacesPageAndClearsPreviousContents() throws {
         let view = MediaPreviewImage.ImageView()
         view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
-        view.setImage(try fixtureImage(width: 200, height: 100))
+        let landscape = try fixtureImage(width: 200, height: 100)
+        let portrait = try fixtureImage(width: 100, height: 200)
+        view.setImage(landscape, animated: true)
+        XCTAssertNil(view.imageLayer.animation(forKey: kCATransition))
         view.layoutSubtreeIfNeeded()
         let first = try XCTUnwrap(view.imageLayer.contents as AnyObject?)
-        view.setImage(try fixtureImage(width: 100, height: 200))
+        view.setImage(portrait, animated: true)
+        XCTAssertNotNil(view.imageLayer.animation(forKey: kCATransition))
+        XCTAssertNotNil(view.imageLayer.animation(forKey: "page.arrival"))
         view.layoutSubtreeIfNeeded()
         XCTAssertFalse(view.imageLayer.contents as AnyObject? === first)
         XCTAssertEqual(view.imageLayer.frame.size, CGSize(width: 200, height: 400))
-        view.setImage(nil)
+        // Relayout must not replay a handoff, and reduced motion must replace the image immediately.
+        view.finishHandoff()
+        view.setImage(portrait, animated: true)
+        XCTAssertTrue(view.imageLayer.animationKeys()?.isEmpty ?? true)
+        view.setImage(landscape, animated: false)
+        XCTAssertTrue(view.imageLayer.animationKeys()?.isEmpty ?? true)
+        view.setImage(nil, animated: true)
         view.layoutSubtreeIfNeeded()
         XCTAssertNil(view.imageLayer.contents)
         XCTAssertNil(view.imageLayer.shadowPath)

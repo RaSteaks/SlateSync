@@ -879,15 +879,19 @@ final class SM08OwnershipTests: XCTestCase {
 
     @MainActor
     func testInvalidSettingsNeverReachTolerantPersistence() async {
-        let service = GlobalSettingsFake()
-        let settings = GlobalSettingsModel(service: service)
-        await settings.load()
-        settings.setValue("invalid-number", for: .modelRequestTimeoutMS)
-        await settings.save()
-        let saves = await service.saveCount
-        XCTAssertEqual(saves, 0)
-        XCTAssertEqual(settings.value(.modelRequestTimeoutMS), "invalid-number")
-        if case .failed = settings.operation {} else { XCTFail("非法输入不能显示保存成功") }
+        // Timeout errors are translated to seconds in the editor; other limits use the domain error.
+        for (key, input) in [(GlobalSettingKey.modelRequestTimeoutMS, "invalid-number"), (.modelPageConcurrency, "0")] {
+            let service = GlobalSettingsFake()
+            let settings = GlobalSettingsModel(service: service)
+            await settings.load()
+            settings.setValue(input, for: key)
+            await settings.save()
+            let saves = await service.saveCount
+            XCTAssertEqual(saves, 0, key.rawValue)
+            XCTAssertEqual(settings.value(key), input)
+            guard case let .failed(error) = settings.operation else { return XCTFail("Accepted invalid \(key)") }
+            XCTAssertEqual(error.code, "GLOBAL_CONFIG_INVALID")
+        }
     }
 
     func testPrivacyIsEnforcedAtLogSinkAndReadBoundary() async throws {

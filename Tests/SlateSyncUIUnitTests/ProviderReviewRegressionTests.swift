@@ -40,9 +40,9 @@ final class ProviderReviewRegressionTests: XCTestCase {
         XCTAssertNil(model.probeResults["openai"], "Latest discovery must not be hidden by an old green probe summary")
         XCTAssertEqual(model.discoveryResults["openai"]?.source, .staticFallback)
         XCTAssertTrue(ProviderPresentation.isVerified(.init(providerID: "openai", modelID: "openai/vision"), in: try XCTUnwrap(model.live)))
-        await service.blockNextDiscovery()
+        await service.block(.discovery)
         let request = Task { await model.discover(providerID: "openai") }
-        await service.waitForDiscovery()
+        await service.waitForBlockedRequest()
         await model.cancelProbe(providerID: "openai")
         _ = await request.value
         XCTAssertNil(model.probeResults["openai"])
@@ -118,15 +118,6 @@ final class ProviderReviewRegressionTests: XCTestCase {
         XCTAssertFalse(ProviderPresentation.isVerified(.init(providerID: "openai", modelID: "openai/vision"), in: try XCTUnwrap(model.live)))
     }
 
-    func testRestorationBaselineDoesNotOverwriteInterveningRoleChange() async throws {
-        let original = ProviderSelections(.init([.defaultProviderID: "openai", .defaultModelID: "openai/vision"]))
-        let expected = original.removing("openai")
-        let changed = reviewProjection(values: .init([.defaultProviderID: "openrouter", .defaultModelID: "another-model"]))
-        XCTAssertThrowsError(try ProviderSelectionChange.restore(providerID: "openai", original: original, expected: expected).applying(to: changed)) { error in
-            XCTAssertEqual((error as? SlateSyncError)?.code, "PROVIDER_SELECTION_CHANGED")
-        }
-    }
-
     func testMissingKeyGatePreservesAnonymousCustomEndpoints() {
         XCTAssertFalse(ProviderPresentation.canUseModels(requiresCredential: true, hasSavedCredential: false))
         XCTAssertFalse(ProviderPresentation.canUseModels(requiresCredential: true, hasSavedCredential: false, draftKey: "  "))
@@ -166,39 +157,31 @@ final class ProviderReviewRegressionTests: XCTestCase {
         XCTAssertEqual(error.code, "MODEL_NOT_VERIFIED")
     }
 
-    func testFailedDeletionEndsCanceledDiscoveryWithoutRemovingProvider() async throws {
-        let service = ReviewSettingsFake()
-        let model = GlobalSettingsModel(service: service)
-        await model.load()
+    func testFailedDeletionCancelsDiscoveryOrProbeAndKeepsProvider() async {
         let providerID = reviewCustom(status: nil).id
-        await service.blockNextDiscovery()
-        await service.rejectSave()
-        let request = Task { await model.discover(providerID: providerID) }
-        await service.waitForDiscovery()
-        let deleted = await model.removeCustomProvider(id: providerID)
-        _ = await request.value
-        XCTAssertFalse(deleted)
-        XCTAssertTrue(model.customProviders.contains { $0.id == providerID })
-        XCTAssertFalse(model.providerOperations[providerID]?.isRunning == true)
-        XCTAssertFalse(model.probingProviderIDs.contains(providerID))
+        for purpose in [ProviderEndpointPurpose.discovery, .probe] {
+            let service = ReviewSettingsFake()
+            let model = GlobalSettingsModel(service: service)
+            await model.load()
+            await service.block(purpose)
+            await service.rejectSave()
+            let request = Task {
+                if purpose == .discovery {
+                    _ = await model.discover(providerID: providerID)
+                } else {
+                    _ = await model.probe(providerID: providerID, modelIDs: ["vision"])
+                }
+            }
+            // Deletion must cancel an in-flight request even when its own save fails.
+            await service.waitForBlockedRequest()
+            let deleted = await model.removeCustomProvider(id: providerID)
+            await request.value
+            XCTAssertFalse(deleted, purpose.rawValue)
+            XCTAssertTrue(model.customProviders.contains { $0.id == providerID }, purpose.rawValue)
+            XCTAssertFalse(model.providerOperations[providerID]?.isRunning == true, purpose.rawValue)
+            XCTAssertFalse(model.probingProviderIDs.contains(providerID), purpose.rawValue)
+        }
     }
-    func testFailedDeletionAlsoEndsCanceledProbe() async {
-        let service = ReviewSettingsFake()
-        let model = GlobalSettingsModel(service: service)
-        await model.load()
-        let providerID = reviewCustom(status: nil).id
-        await service.blockNextProbe()
-        await service.rejectSave()
-        let request = Task { await model.probe(providerID: providerID, modelIDs: ["vision"]) }
-        await service.waitForDiscovery()
-        let deleted = await model.removeCustomProvider(id: providerID)
-        _ = await request.value
-        XCTAssertFalse(deleted)
-        XCTAssertFalse(model.providerOperations[providerID]?.isRunning == true)
-        XCTAssertFalse(model.probingProviderIDs.contains(providerID))
-        XCTAssertTrue(model.customProviders.contains { $0.id == providerID })
-    }
-
 }
 
 private func reviewCustom(status: ModelCapabilityStatus?) -> CustomProviderConfiguration {
@@ -219,8 +202,7 @@ private actor ReviewSettingsFake: GlobalSettingsWorkflowServing {
     var keyFails = false
     var refreshFails = false
     var saveFails = false
-    var blocked = false
-    var blockedProbe = false
+    var blockedPurpose: ProviderEndpointPurpose?
     var probeResponse: CheckedContinuation<ModelProbeResult, Error>?
     var started = false
     var keyWrites = 0
@@ -231,9 +213,8 @@ private actor ReviewSettingsFake: GlobalSettingsWorkflowServing {
         values[.defaultProviderID] = providers[0].id; values[.defaultModelID] = "vision"
     }
     func rejectSave() { saveFails = true }
-    func blockNextProbe() { blockedProbe = true; started = false }
-    func blockNextDiscovery() { blocked = true; started = false }
-    func waitForDiscovery() async { if !started { await withCheckedContinuation { entered = $0 } } }
+    func block(_ purpose: ProviderEndpointPurpose) { blockedPurpose = purpose; started = false }
+    func waitForBlockedRequest() async { if !started { await withCheckedContinuation { entered = $0 } } }
     func configureCredentialFailure(write: Bool, refresh: Bool = false) { keyFails = write; refreshFails = refresh }
     func globalSettings() async throws -> GlobalSettingsProjection {
         if refreshFails && keyWrites > 0 { throw SlateSyncError(code: "REFRESH_FAILURE", message: "Synthetic refresh failure") }
@@ -259,7 +240,7 @@ private actor ReviewSettingsFake: GlobalSettingsWorkflowServing {
         if keyFails { throw SlateSyncError(code: "KEY_FAILURE", message: "Synthetic key failure") }
     }
     func discoverModels(providerID: String, forceRefresh: Bool) async throws -> ModelDiscoveryResult {
-        if blocked {
+        if blockedPurpose == .discovery {
             started = true; entered?.resume(); entered = nil
             return try await withCheckedThrowingContinuation { response = $0 }
         }
@@ -267,7 +248,7 @@ private actor ReviewSettingsFake: GlobalSettingsWorkflowServing {
             visionModelCount: 0, fixedModelCount: 0, models: [], warning: "Synthetic network timeout")
     }
     func probeModels(providerID: String, modelIDs: [String], progress: @escaping @Sendable (ModelProbeProgress) -> Void) async throws -> ModelProbeResult {
-        if blockedProbe {
+        if blockedPurpose == .probe {
             started = true; entered?.resume(); entered = nil
             return try await withCheckedThrowingContinuation { probeResponse = $0 }
         }

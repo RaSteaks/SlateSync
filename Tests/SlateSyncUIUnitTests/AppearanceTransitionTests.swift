@@ -8,10 +8,22 @@ import XCTest
 /// snapshot/mask boundary without launching the app or taking display focus.
 @MainActor
 final class AppearanceTransitionTests: XCTestCase {
-    func testCircularHoleRevealsCenterAndEventuallyEveryCorner() {
+    func testCircularRevealStartsAtTopTrailingAndClearsEveryCorner() {
         for size in [CGSize(width: 960, height: 600), CGSize(width: 1_440, height: 900),
                      CGSize(width: 700, height: 540), CGSize(width: 2_560, height: 1_440)] {
             let bounds = CGRect(origin: CGPoint(x: 17, y: 31), size: size)
+            let topTrailing = AppearanceReveal.origin(in: bounds)
+            XCTAssertEqual(topTrailing, CGPoint(x: bounds.maxX, y: bounds.maxY))
+            let radius = AppearanceReveal.radius(in: bounds, from: topTrailing)
+            XCTAssertGreaterThan(radius, hypot(size.width, size.height))
+            let start = AppearanceReveal.maskPath(in: bounds, origin: topTrailing, radius: 0.001)
+            XCTAssertTrue(start.contains(CGPoint(x: bounds.minX + 1, y: bounds.minY + 1), using: .evenOdd))
+            let midway = AppearanceReveal.maskPath(in: bounds, origin: topTrailing, radius: radius / 2)
+            XCTAssertFalse(midway.contains(CGPoint(x: bounds.maxX - 40, y: bounds.maxY - 40), using: .evenOdd))
+            XCTAssertTrue(midway.contains(CGPoint(x: bounds.minX + 40, y: bounds.minY + 40), using: .evenOdd),
+                          "The bottom-left is still old halfway through the sweep")
+
+            // Interior origins also exercise the circular hole and its opaque exterior within the same bounds.
             for origin in [CGPoint(x: bounds.minX + 180, y: bounds.minY + 30),
                            CGPoint(x: bounds.midX, y: bounds.midY),
                            CGPoint(x: bounds.maxX - 20, y: bounds.maxY - 20)] {
@@ -32,24 +44,6 @@ final class AppearanceTransitionTests: XCTestCase {
                     XCTAssertTrue(partial.contains(outsideCircle, using: .evenOdd), "Outside the circle retains the old theme")
                 }
             }
-        }
-    }
-
-    func testRevealStartsAtTopTrailingCornerAndSweepsToTheOppositeCorner() {
-        for size in [CGSize(width: 960, height: 600), CGSize(width: 1_440, height: 900)] {
-            let bounds = CGRect(origin: CGPoint(x: 5, y: 9), size: size)
-            let origin = AppearanceReveal.origin(in: bounds)
-            XCTAssertEqual(origin, CGPoint(x: bounds.maxX, y: bounds.maxY), "Top-right of the window frame")
-            // The farthest corner is bottom-left; the radius must clear it.
-            let radius = AppearanceReveal.radius(in: bounds, from: origin)
-            XCTAssertGreaterThan(radius, hypot(size.width, size.height))
-            let start = AppearanceReveal.maskPath(in: bounds, origin: origin, radius: 0.001)
-            XCTAssertTrue(start.contains(CGPoint(x: bounds.minX + 1, y: bounds.minY + 1), using: .evenOdd),
-                          "Before the reveal the old appearance covers the far corner")
-            let midway = AppearanceReveal.maskPath(in: bounds, origin: origin, radius: radius / 2)
-            XCTAssertFalse(midway.contains(CGPoint(x: bounds.maxX - 40, y: bounds.maxY - 40), using: .evenOdd))
-            XCTAssertTrue(midway.contains(CGPoint(x: bounds.minX + 40, y: bounds.minY + 40), using: .evenOdd),
-                          "The bottom-left is still old halfway through the sweep")
         }
     }
 
@@ -82,7 +76,7 @@ final class AppearanceTransitionTests: XCTestCase {
         XCTAssertEqual(saved, ["light", "dark", "system"])
     }
 
-    func testSnapshotOriginInputAndEditorIdentity() throws {
+    func testNativeRevealPreservesEditorAndRemovesOverlayAfterCompletion() async throws {
         let fixture = Fixture()
         defer { fixture.close() }
         fixture.window.makeFirstResponder(fixture.editor)
@@ -99,6 +93,14 @@ final class AppearanceTransitionTests: XCTestCase {
         // click-through child window laid exactly over the app window, so the
         // top-right corner joins the sweep. No subview enters the frame view.
         let cover = try XCTUnwrap(snapshot.window)
+        // Exercise overlay eligibility and clipping on the real captured window.
+        XCTAssertTrue(AppearanceReveal.acceptsOverlay(fixture.window))
+        XCTAssertFalse(AppearanceReveal.acceptsOverlay(cover))
+        XCTAssertFalse(AppearanceReveal.acceptsOverlay(NSWindow(
+            contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)))
+        XCTAssertGreaterThan(AppearanceReveal.cornerRadius(of: fixture.window), 0)
+        XCTAssertEqual(cover.contentView?.layer?.cornerRadius, AppearanceReveal.cornerRadius(of: fixture.window))
+        XCTAssertEqual(cover.contentView?.layer?.masksToBounds, true)
         XCTAssertTrue(cover.parent === fixture.window)
         XCTAssertEqual(cover.frame, fixture.window.frame)
         XCTAssertTrue(cover.ignoresMouseEvents)
@@ -114,27 +116,19 @@ final class AppearanceTransitionTests: XCTestCase {
         XCTAssertTrue(fixture.window.firstResponder === responder)
         XCTAssertEqual(fixture.editor.stringValue, "Unsaved 场记 draft")
         XCTAssertFalse(fixture.window.isVisible)
-        fixture.transition.finish()
+        // Give the native appearance/layout callback a turn without ordering
+        // the window front. This is not a foreground animation/FPS assertion.
+        try await Task.sleep(for: .milliseconds(30))
+        let mask = try XCTUnwrap(snapshot.layer?.mask as? CAShapeLayer)
+        XCTAssertEqual(mask.fillRule, .evenOdd)
+        // One point inside the corner: the hole is centred there, so it is open.
+        let inside = CGPoint(x: snapshot.origin.x - 1, y: snapshot.origin.y - 1)
+        XCTAssertFalse(try XCTUnwrap(mask.path).contains(inside, using: .evenOdd))
+        try await waitForReveal(fixture.transition)
         XCTAssertNil(snapshot.superview)
         XCTAssertNil(cover.parent)
         XCTAssertTrue(fixture.window.childWindows?.isEmpty ?? true)
         XCTAssertNil(fixture.transition.snapshot)
-    }
-
-    /// Only ordinary titled windows get an overlay (never another overlay or a
-    /// borderless helper), and the square-cornered capture is clipped to a
-    /// rounded outline except in full screen.
-    func testOverlayEligibilityAndCornerClip() {
-        let fixture = Fixture()
-        defer { fixture.close() }
-        XCTAssertTrue(AppearanceReveal.acceptsOverlay(fixture.window))
-        let cover = AppearanceOverlayWindow(over: fixture.window)
-        XCTAssertFalse(AppearanceReveal.acceptsOverlay(cover))
-        XCTAssertFalse(AppearanceReveal.acceptsOverlay(NSWindow(
-            contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)))
-        XCTAssertGreaterThan(AppearanceReveal.cornerRadius(of: fixture.window), 0)
-        XCTAssertEqual(cover.contentView?.layer?.cornerRadius, AppearanceReveal.cornerRadius(of: fixture.window))
-        XCTAssertEqual(cover.contentView?.layer?.masksToBounds, true)
     }
 
     func testRapidRequestsKeepOnlyLatestAndSkipMatchingDestination() throws {
@@ -234,75 +228,6 @@ final class AppearanceTransitionTests: XCTestCase {
         }
     }
 
-    func testNativeAppearanceCallbackInstallsMaskAndCleansUp() async throws {
-        let fixture = Fixture()
-        defer { fixture.close() }
-        fixture.transition.change(to: "dark", reduceMotion: false) {
-            fixture.window.appearance = NSAppearance(named: .darkAqua)
-        }
-        let snapshot = try XCTUnwrap(fixture.transition.snapshot)
-        // Give the native appearance/layout callback a turn without ordering
-        // the window front. This is not a foreground animation/FPS assertion.
-        try await Task.sleep(for: .milliseconds(30))
-        let mask = try XCTUnwrap(snapshot.layer?.mask as? CAShapeLayer)
-        XCTAssertEqual(mask.fillRule, .evenOdd)
-        // Core Animation may complete immediately for an unordered window;
-        // timing is verified separately, without pretending to sample display FPS.
-        // One point inside the corner: the hole is centred there, so it is open.
-        let inside = CGPoint(x: snapshot.origin.x - 1, y: snapshot.origin.y - 1)
-        XCTAssertFalse(try XCTUnwrap(mask.path).contains(inside, using: .evenOdd))
-        try await waitForReveal(fixture.transition)
-        XCTAssertNil(fixture.transition.snapshot)
-        XCTAssertNil(snapshot.superview)
-        XCTAssertFalse(fixture.window.isVisible)
-    }
-
-    func testSwiftUIPreferenceUpdateRevealsWithoutReplacingHostedEditor() async throws {
-        let state = HostedState()
-        let transition = AppearanceTransition()
-        let host = NSHostingView(rootView: HostedSurface(state: state, transition: transition))
-        host.sizingOptions = []
-        let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 960, height: 600),
-                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        defer {
-            transition.finish()
-            window.contentView = nil
-            window.close()
-        }
-        host.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .milliseconds(60))
-        let source = try XCTUnwrap(transition.source)
-        XCTAssertEqual(window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), .aqua)
-        for preference in ["dark", "light"] {
-            transition.change(to: preference, reduceMotion: false) { state.preference = preference }
-            let snapshot = try XCTUnwrap(transition.snapshot)
-            let image = try XCTUnwrap(snapshot.image)
-            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
-            for point in [CGPoint(x: 30, y: 100), CGPoint(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)] {
-                XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x: Int(point.x), y: Int(point.y))).alphaComponent,
-                                     0.99, "Native sidebar material must not leak the new theme outside the circle")
-            }
-            // Optional artifact export keeps offline capture evidence out of
-            // the repository and never reads another app's on-screen pixels.
-            if let directory = ProcessInfo.processInfo.environment["SLATESYNC_APPEARANCE_EVIDENCE_DIR"] {
-                let url = URL(fileURLWithPath: directory, isDirectory: true)
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-                    .write(to: url.appendingPathComponent("before-\(preference).png"))
-            }
-            try await Task.sleep(for: .milliseconds(100))
-            host.layoutSubtreeIfNeeded()
-            XCTAssertNotNil(snapshot.layer?.mask, "The actual preferredColorScheme update must start the reveal")
-            try await waitForReveal(transition)
-            XCTAssertNil(transition.snapshot)
-            XCTAssertTrue(transition.source === source, "Changing appearance preserves the hosted control")
-            XCTAssertEqual(state.draft, "Unsaved 场记 draft")
-            XCTAssertFalse(window.isVisible)
-        }
-    }
-
     /// The production wiring: an explicit `preferredColorScheme` for every choice
     /// (system resolves to the live system value). Every light/dark/system change
     /// must leave the window and its content in the same appearance — the nil
@@ -329,16 +254,45 @@ final class AppearanceTransitionTests: XCTestCase {
             let color = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide * 3 / 4, y: rep.pixelsHigh * 4 / 5)?.usingColorSpace(.deviceRGB))
             return color.brightnessComponent < 0.5
         }
+        let source = try XCTUnwrap(transition.source)
+        XCTAssertFalse(isDark(window.effectiveAppearance))
         let systemIsDark = isDark(NSApplication.shared.effectiveAppearance)
         // Includes light → system, the choice that used to split the window.
-        for preference in ["dark", "light", "system", "dark", "system"] {
+        for (index, preference) in ["dark", "light", "system", "dark", "system"].enumerated() {
             transition.change(to: preference, reduceMotion: false) { state.preference = preference }
+            // The first two choices always change theme and produce both capture fixtures.
+            if index < 2 {
+                let snapshot = try XCTUnwrap(transition.snapshot)
+                try checkCapturedAppearance(try XCTUnwrap(snapshot.image), before: preference)
+                try await Task.sleep(for: .milliseconds(100))
+                host.layoutSubtreeIfNeeded()
+                XCTAssertNotNil(snapshot.layer?.mask, "The actual preferredColorScheme update must start the reveal")
+            }
             try await waitForReveal(transition)
             try await Task.sleep(for: .milliseconds(150))
             XCTAssertNil(transition.snapshot, "\(preference): the reveal overlay must be gone")
-            let expectedDark = AppearanceReveal.isDark(preference, systemIsDark: systemIsDark)
+            XCTAssertTrue(transition.source === source)
+            XCTAssertEqual(state.draft, "Unsaved 场记 draft")
+            XCTAssertFalse(window.isVisible)
+            let expectedDark = preference == "system" ? systemIsDark : preference == "dark"
             XCTAssertEqual(isDark(window.effectiveAppearance), expectedDark, "\(preference): window")
             XCTAssertEqual(try contentIsDark(), expectedDark, "\(preference): content must agree with the window")
+        }
+    }
+
+    private func checkCapturedAppearance(_ image: NSImage, before preference: String) throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
+        for point in [CGPoint(x: 30, y: 100), CGPoint(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)] {
+            XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x: Int(point.x), y: Int(point.y))).alphaComponent,
+                                 0.99, "Native sidebar material must not leak the new theme outside the circle")
+        }
+        // Optional artifact export keeps offline capture evidence out of
+        // the repository and never reads another app's on-screen pixels.
+        if let directory = ProcessInfo.processInfo.environment["SLATESYNC_APPEARANCE_EVIDENCE_DIR"] {
+            let url = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: url.appendingPathComponent("before-\(preference).png"))
         }
     }
 
@@ -359,30 +313,6 @@ final class AppearanceTransitionTests: XCTestCase {
         var draft = "Unsaved 场记 draft"
     }
 
-    private struct HostedSurface: View {
-        @Bindable var state: HostedState
-        let transition: AppearanceTransition
-
-        var body: some View {
-            NavigationSplitView {
-                List { Text("Project Library"); Text("Workspace") }
-                    .listStyle(.sidebar)
-                    .safeAreaInset(edge: .bottom) {
-                        Image(systemName: "sun.max")
-                            .frame(width: 20, height: 20)
-                            .background(AppearanceTransitionAnchor(transition: transition, preference: state.preference))
-                            .padding(20)
-                    }
-                    .navigationSplitViewColumnWidth(230)
-            } detail: {
-                TextField("Draft", text: $state.draft)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .windowBackgroundColor))
-            }
-            .preferredColorScheme(state.preference == "dark" ? .dark : .light)
-        }
-    }
-
     private struct SyncedSurface: View {
         @Bindable var state: HostedState
         let transition: AppearanceTransition
@@ -399,7 +329,9 @@ final class AppearanceTransitionTests: XCTestCase {
                     }
                     .navigationSplitViewColumnWidth(230)
             } detail: {
-                SlateSyncTheme.canvas.frame(maxWidth: .infinity, maxHeight: .infinity)
+                SlateSyncTheme.canvas.overlay(alignment: .topLeading) {
+                    TextField("Draft", text: $state.draft).frame(width: 160)
+                }
             }
             .preferredColorScheme(AppearanceController.colorScheme(
                 for: state.preference, systemIsDark: SystemAppearanceMonitor.shared.isDark))

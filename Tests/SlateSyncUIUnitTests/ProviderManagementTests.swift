@@ -6,21 +6,16 @@ import XCTest
 final class ProviderManagementTests: XCTestCase {
     func testCredentialReadFailureKeepsProviderVisible() {
         let builtin = ProviderSummary(id: "openai", label: "OpenAI", configured: false, type: .builtin, editable: true)
-        XCTAssertTrue(ProviderListPresentation.isAdded(builtin, credentialStatus: .unavailable))
-        XCTAssertTrue(ProviderListPresentation.isAdded(builtin, credentialStatus: .authorizationRequired))
+        // A failed read must leave the saved service reachable for recovery.
+        for status: CredentialStatus in [.unavailable, .authorizationRequired, .temporarilyUnavailable, .unreadable] {
+            XCTAssertTrue(ProviderListPresentation.isAdded(builtin, credentialStatus: status), "\(status)")
+        }
         XCTAssertFalse(ProviderListPresentation.isAdded(builtin, credentialStatus: .missing))
         let custom = ProviderSummary(id: "custom", label: "Custom", configured: false, type: .custom, editable: true)
         XCTAssertTrue(ProviderListPresentation.isAdded(custom, credentialStatus: .missing))
-    }
-
-    func testTransientCredentialNoticeNeverSuggestsReset() {
         let transient = ProviderListPresentation.credentialNotice(.temporarilyUnavailable)
         XCTAssertNotNil(transient)
         XCTAssertNotEqual(transient, ProviderListPresentation.credentialNotice(.unreadable))
-        let builtin = ProviderSummary(id: "openai", label: "OpenAI", configured: false, type: .builtin, editable: true)
-        XCTAssertTrue(ProviderListPresentation.isAdded(builtin, credentialStatus: .temporarilyUnavailable))
-        XCTAssertTrue(ProviderListPresentation.isAdded(builtin, credentialStatus: .unreadable))
-        XCTAssertEqual(CredentialChip(.temporarilyUnavailable).symbol, "clock")
     }
 
     func testLocalSearchIncludesNotesAndClearsImmediately() {
@@ -39,6 +34,10 @@ final class ProviderManagementTests: XCTestCase {
         XCTAssertTrue(first.configurationSaved)
         XCTAssertFalse(first.credentialSaved)
         XCTAssertFalse(first.isComplete)
+        // Retrying replaces the operation state, so inspect the first write failure here.
+        guard case let .failed(error) = model.operation else { return XCTFail("Expected credential failure") }
+        XCTAssertEqual(error.code, "TEST_KEY")
+        XCTAssertTrue(error.message.contains("Key write failed"))
         let id = try XCTUnwrap(first.provider?.id)
         await service.allowCredentialWrite()
         let retried = await save(model, existing: first.provider, key: "test-key")
@@ -64,26 +63,6 @@ final class ProviderManagementTests: XCTestCase {
         XCTAssertTrue(model.customProviders.isEmpty, "Cancel after failed save must not leave a phantom draft entry")
         let keyWrites = await service.keyWrites
         XCTAssertEqual(keyWrites, 0)
-    }
-
-    func testBlankInputPreservesExistingCredential() async {
-        let service = ProviderSaveFake()
-        let model = GlobalSettingsModel(service: service)
-        await model.load()
-        let result = await save(model, key: nil)
-        XCTAssertTrue(result.isComplete)
-        let writes = await service.keyWrites
-        XCTAssertEqual(writes, 0)
-    }
-
-    func testCredentialFailurePreservesSanitizedReason() async {
-        let service = ProviderSaveFake()
-        let model = GlobalSettingsModel(service: service)
-        await model.load()
-        _ = await save(model, key: "test-key")
-        guard case let .failed(error) = model.operation else { return XCTFail("Expected credential failure") }
-        XCTAssertEqual(error.code, "TEST_KEY")
-        XCTAssertTrue(error.message.contains("Key write failed"))
     }
 
     func testRefreshFailureDoesNotReportSuccessfulWriteAsFailed() async {
@@ -121,6 +100,8 @@ final class ProviderManagementTests: XCTestCase {
         XCTAssertEqual(result.provider?.manualModelIds, ["vision-test", "vision-backup"])
         let stored = await service.providers
         XCTAssertEqual(stored, [try XCTUnwrap(result.provider)])
+        let keyWrites = await service.keyWrites
+        XCTAssertEqual(keyWrites, 0, "Creating and editing without a new key must leave credentials alone")
     }
 
     func testDraftDiscoveryDoesNotSaveConfigurationOrCredential() async throws {

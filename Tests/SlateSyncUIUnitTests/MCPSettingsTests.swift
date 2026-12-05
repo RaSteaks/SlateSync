@@ -6,7 +6,7 @@ import XCTest
 /// Lifecycle regression tests use a protocol double and isolated preferences;
 /// they never launch the app, inspect the screen, or read real provider settings.
 @MainActor final class MCPSettingsTests: XCTestCase {
-    func testDefaultIsOffAndEnablingPersistsAndStartsOnlyOnce() async throws {
+    func testAutomaticStartPersistsAcrossLaunchAndStopsWhenDisabled() async throws {
         let (preferences, suite) = try isolatedPreferences()
         defer { preferences.removePersistentDomain(forName: suite) }
         let service = MCPServiceDouble()
@@ -23,31 +23,25 @@ import XCTest
         starts = await service.starts
         XCTAssertEqual(starts, 1)
         XCTAssertTrue(model.isRunning)
-        let restored = MCPSettingsModel(service: service, preferences: preferences, socketPath: "/tmp/fixture.sock")
-        XCTAssertTrue(restored.automaticallyStarts)
-        XCTAssertEqual(restored.configuration, model.configuration)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(model.clientConfiguration.utf8)) as? [String: Any])
         let servers = try XCTUnwrap(object["mcpServers"] as? [String: [String: Any]])
         XCTAssertEqual(servers["slatesync"]?["command"] as? String, model.configuration.executablePath)
         XCTAssertEqual(servers["slatesync"]?["args"] as? [String], ["--connect", "/tmp/fixture.sock"])
         await model.drain()
-    }
 
-    func testLaunchRestoresAutomaticStartAndDisablingStopsService() async throws {
-        let (preferences, suite) = try isolatedPreferences()
-        defer { preferences.removePersistentDomain(forName: suite) }
-        preferences.set(true, forKey: MCPSettingsModel.automaticKey)
-        preferences.set(try JSONEncoder().encode(MCPLaunchConfiguration(executablePath: "/tmp/run_mcp.sh", directories: ["/tmp/media"])), forKey: MCPSettingsModel.configurationKey)
-        let service = MCPServiceDouble()
-        let model = MCPSettingsModel(service: service, preferences: preferences, socketPath: "/tmp/fixture.sock")
-        model.activate()
-        try await settled(model)
-        XCTAssertTrue(model.isRunning)
-        model.setAutomaticallyStarts(false)
-        try await settled(model)
-        XCTAssertFalse(model.isRunning)
+        // Relaunch from the preferences actually written by the first owner.
+        let nextService = MCPServiceDouble()
+        let restored = MCPSettingsModel(service: nextService, preferences: preferences, socketPath: "/tmp/fixture.sock")
+        XCTAssertTrue(restored.automaticallyStarts)
+        XCTAssertEqual(restored.configuration, model.configuration)
+        restored.activate()
+        try await settled(restored)
+        XCTAssertTrue(restored.isRunning)
+        restored.setAutomaticallyStarts(false)
+        try await settled(restored)
+        XCTAssertFalse(restored.isRunning)
         XCTAssertFalse(preferences.bool(forKey: MCPSettingsModel.automaticKey))
-        let stops = await service.stops
+        let stops = await nextService.stops
         XCTAssertEqual(stops, 1)
     }
 

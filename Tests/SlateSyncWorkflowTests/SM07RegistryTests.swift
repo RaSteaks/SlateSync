@@ -14,6 +14,18 @@ private actor SM07Credentials: ProviderCredentialReading {
     func testREG01BuiltinsAndPhysicalModelRouting() async throws {
         XCTAssertEqual(ProviderCatalog.definitions.map(\.id), ["openai", "openrouter", "tokenplan", "dashscope", "openai-compatible"])
         let registry = ProviderRegistry(settings: .init([.openAICompatibleBaseUrl: "http://localhost:8080/v1", .openAICompatibleModel: "local/vision"]), credentials: SM07Credentials(["openai": "key", "openrouter": "key", "tokenplan": "key", "dashscope": "key", "openai-compatible": "key"]))
+        // Credential names are persisted independently of the vendor IDs used for routing.
+        let summaries = await registry.providerSummaries()
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.requiredEnv) }), [
+            "openai": ["OPENAI_API_KEY"], "openrouter": ["OPENROUTER_API_KEY"],
+            "tokenplan": ["TOKENPLAN_API_KEY"], "dashscope": ["DASHSCOPE_API_KEY"],
+            "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+        ])
+        for definition in ProviderCatalog.definitions {
+            let descriptor = try await registry.descriptor(providerID: definition.id)
+            XCTAssertEqual(definition.kind.rawValue, definition.id)
+            XCTAssertEqual(descriptor.providerKind, definition.kind, definition.id)
+        }
         let openAI = try await registry.descriptor(providerID: "openai")
         let openRouter = try await registry.descriptor(providerID: "openrouter")
         let direct = try await registry.resolveModel(providerID: "openai", modelID: "openai/gpt-5.6-luna")
@@ -35,6 +47,10 @@ private actor SM07Credentials: ProviderCredentialReading {
         let compatible = try await registry.resolveModel(providerID: "openai-compatible", modelID: "openai-compatible/custom")
         let verified = try await registry.resolveModel(providerID: uuid, modelID: "verified")
         let descriptor = try await registry.descriptor(providerID: uuid)
+        // The legacy gateway retains its vendor routing even after becoming editable.
+        let legacyDescriptor = try await registry.descriptor(providerID: legacy.id)
+        XCTAssertEqual(legacyDescriptor.providerKind, .openAICompatible)
+        XCTAssertNil(descriptor.providerKind)
         XCTAssertEqual(compatible.apiID, "persisted/model")
         XCTAssertEqual(verified.capabilityStatus, .verified)
         await XCTAssertThrowsErrorAsync { _ = try await registry.resolveModel(providerID: uuid, modelID: "pending") }

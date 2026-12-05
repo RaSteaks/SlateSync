@@ -74,12 +74,21 @@ final class ProviderSetupTests: XCTestCase {
         original.primary = good; original.backups = [failed, good]
         let empty = ProviderSelections(.init())
         let snapshot = Self.snapshot(custom: custom)
-        let restored = try ProviderSelectionChange.restore(providerID: custom.id, original: original, expected: empty).applying(to: snapshot)
+        let customRestore = ProviderSelectionChange.restore(providerID: custom.id, original: original, expected: empty)
+        let restored = try customRestore.applying(to: snapshot)
         XCTAssertEqual(ProviderSelections(restored.values).primary, good)
         XCTAssertEqual(ProviderSelections(restored.values).backups, [good])
-        var changed = snapshot.values
-        changed[.defaultProviderID] = "openai"; changed[.defaultModelID] = "vision-a"
-        XCTAssertThrowsError(try ProviderSelectionChange.restore(providerID: custom.id, original: original, expected: empty).applying(to: Self.snapshot(values: changed, custom: custom)))
+
+        // An intervening default selection takes precedence over either provider's saved roles.
+        let builtin = ProviderSelections(.init([.defaultProviderID: "openai", .defaultModelID: "openai/vision"]))
+        let builtinRestore = ProviderSelectionChange.restore(providerID: "openai", original: builtin, expected: builtin.removing("openai"))
+        for (restore, newProvider, newModel) in [(customRestore, "openai", "vision-a"), (builtinRestore, "openrouter", "another-model")] {
+            let changed = Self.snapshot(values: .init([.defaultProviderID: newProvider, .defaultModelID: newModel]), custom: custom)
+            XCTAssertThrowsError(try restore.applying(to: changed), newProvider) { error in
+                XCTAssertEqual((error as? SlateSyncError)?.code, "PROVIDER_SELECTION_CHANGED", newProvider)
+            }
+        }
+
         let stale = CustomProviderConfiguration(id: custom.id, name: custom.name, baseUrl: custom.baseUrl,
             manualModelIds: custom.manualModelIds, revision: 2, capabilityCache: custom.capabilityCache)
         XCTAssertFalse(ProviderPresentation.isVerified(good, in: Self.snapshot(custom: stale)))

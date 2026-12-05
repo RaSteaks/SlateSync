@@ -16,7 +16,7 @@ final class RecognitionRequestSettingsTests: XCTestCase {
         .modelPageConcurrency: "2", .maxConcurrentRecognitions: "1",
     ]
 
-    func testMissingRequestOverridesDisplayDefaultsWithoutPersistingThem() async throws {
+    func testRequestDefaultsStayImplicitAndEditedOverridesSurviveRefreshAndReload() async throws {
         let service = makeService()
         let settings = try await load(service)
         for (key, value) in defaults {
@@ -26,34 +26,10 @@ final class RecognitionRequestSettingsTests: XCTestCase {
         XCTAssertEqual(settings.requestTimeoutSeconds, "180")
         XCTAssertEqual(settings.value(.paddleOCRPython), "", "Other panes keep their existing override semantics")
         await settings.save()
-        let saved = try await service.globalSettings()
-        XCTAssertTrue(saved.values.values.isEmpty)
-    }
+        let initial = try await service.globalSettings()
+        XCTAssertTrue(initial.values.values.isEmpty)
 
-    func testInheritedRequestValuesAndClearedDraftUseRuntimePrecedence() async throws {
-        let service = makeService(environment: ["MODEL_REQUEST_TIMEOUT_MS": "270000", "MODEL_PAGE_CONCURRENCY": "4"])
-        let settings = try await load(service)
-        XCTAssertEqual(settings.value(.modelRequestTimeoutMS), "270000")
-        XCTAssertEqual(settings.requestTimeoutSeconds, "270")
-        XCTAssertEqual(settings.value(.modelPageConcurrency), "4")
-        XCTAssertEqual(settings.value(.modelRequestMaxRetries), "1")
-        XCTAssertNil(settings.draft[.modelRequestTimeoutMS])
-
-        settings.setValue("300000", for: .modelRequestTimeoutMS)
-        await settings.save()
-        XCTAssertEqual(settings.value(.modelRequestTimeoutMS), "300000")
-        settings.setValue("", for: .modelRequestTimeoutMS)
-        XCTAssertEqual(settings.value(.modelRequestTimeoutMS), "", "Clearing must remain possible while editing")
-        XCTAssertEqual(settings.requestTimeoutSeconds, "")
-        await settings.save()
-        let saved = try await service.globalSettings()
-        XCTAssertNil(saved.values[.modelRequestTimeoutMS])
-        XCTAssertEqual(settings.value(.modelRequestTimeoutMS), "270000")
-    }
-
-    func testEditedRequestValuesPersistAcrossReloadAndRefreshKeepsDraft() async throws {
-        let service = makeService()
-        let settings = try await load(service)
+        // Refresh must keep unsaved edits; reopening must read the committed overrides.
         let edited: [GlobalSettingKey: String] = [
             .modelRequestTimeoutMS: "240000", .modelRequestMaxRetries: "0",
             .modelPageConcurrency: "3", .maxConcurrentRecognitions: "2",
@@ -98,25 +74,6 @@ final class RecognitionRequestSettingsTests: XCTestCase {
         XCTAssertEqual(reopened.value(.visionOCRRecognitionLevel), "fast")
     }
 
-    func testOutOfRangeEditsAreRetainedAndDoNotReachPersistence() async throws {
-        let service = makeService()
-        let settings = try await load(service)
-        let invalid: [GlobalSettingKey: String] = [
-            .modelRequestTimeoutMS: "29999", .modelRequestMaxRetries: "4",
-            .modelPageConcurrency: "0", .maxConcurrentRecognitions: "17",
-        ]
-        for (key, value) in invalid {
-            settings.setValue(value, for: key)
-            await settings.save()
-            guard case .failed(let error) = settings.operation else { return XCTFail("Accepted invalid \(key)") }
-            XCTAssertEqual(error.code, "GLOBAL_CONFIG_INVALID")
-            XCTAssertEqual(settings.value(key), value)
-            let unchanged = try await service.globalSettings()
-            XCTAssertTrue(unchanged.values.values.isEmpty)
-            settings.setValue(defaults[key]!, for: key)
-        }
-    }
-
     func testSecondsEditingPreservesLegacyMillisecondsAndPartialInput() async throws {
         let service = makeService()
         _ = try await service.saveGlobalSettings(values: .init([.modelRequestTimeoutMS: "30001"]), customProviders: [])
@@ -139,8 +96,11 @@ final class RecognitionRequestSettingsTests: XCTestCase {
     }
 
     func testInvalidSecondsStayEditableAndClearingRestoresInheritedTimeout() async throws {
-        let service = makeService(environment: ["MODEL_REQUEST_TIMEOUT_MS": "270000"])
+        let service = makeService(environment: ["MODEL_REQUEST_TIMEOUT_MS": "270000", "MODEL_PAGE_CONCURRENCY": "4"])
         let settings = try await load(service)
+        XCTAssertNil(settings.draft[.modelRequestTimeoutMS])
+        XCTAssertEqual(settings.requestTimeoutSeconds, "270")
+        XCTAssertEqual(settings.value(.modelPageConcurrency), "4")
         for seconds in ["29.999", "3600.001", "30.0001", "invalid"] {
             settings.requestTimeoutSeconds = seconds
             await settings.save()
@@ -151,9 +111,16 @@ final class RecognitionRequestSettingsTests: XCTestCase {
             let unchanged = try await service.globalSettings()
             XCTAssertNil(unchanged.values[.modelRequestTimeoutMS])
         }
+        // Clear an actual saved override to exercise fallback to the runtime value.
+        settings.requestTimeoutSeconds = "300"
+        await settings.save()
+        let overridden = try await service.globalSettings()
+        XCTAssertEqual(overridden.values[.modelRequestTimeoutMS], "300000")
         settings.requestTimeoutSeconds = ""
         XCTAssertEqual(settings.requestTimeoutSeconds, "")
         await settings.save()
+        let cleared = try await service.globalSettings()
+        XCTAssertNil(cleared.values[.modelRequestTimeoutMS])
         XCTAssertEqual(settings.requestTimeoutSeconds, "270")
     }
 
@@ -227,12 +194,17 @@ final class RecognitionRequestSettingsTests: XCTestCase {
             URL(fileURLWithPath: $0, isDirectory: true)
         }
         if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        // Field geometry is tightest at the minimum width. Capture both appearances
+        // and the wider layout when visual evidence is requested.
+        let minimum = CGSize(width: 700, height: 540)
+        let sizes = directory == nil ? [minimum] : [minimum, CGSize(width: 1000, height: 700)]
+        let appearances = directory == nil ? [false] : [false, true]
         for language in AppLanguage.allCases {
             preferences.set(language.rawValue, forKey: AppLanguage.preferenceKey)
             L10n.configure(preferences: preferences)
-            for dark in [false, true] {
+            for dark in appearances {
                 preferences.set(dark ? "dark" : "light", forKey: "appearance")
-                for size in [CGSize(width: 700, height: 540), CGSize(width: 1000, height: 700)] {
+                for size in sizes {
                     let navigation = SettingsNavigationModel()
                     navigation.navigate(to: .recognition)
                     let host = NSHostingView(rootView: SettingsRootView(

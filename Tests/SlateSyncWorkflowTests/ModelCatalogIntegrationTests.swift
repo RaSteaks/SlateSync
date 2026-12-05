@@ -33,8 +33,10 @@ final class ModelCatalogIntegrationTests: XCTestCase {
             paddleInstaller: PaddleOCRInstallerService(userDataRoot: root,
                 requirementsURL: root.appending(path: "unused.txt")),
             providerTransportFactory: { transport })
+        // A custom service at the OpenRouter URL must discover off-catalog models.
+        // The injected transport serves this URL entirely offline.
         let provider = try CustomProviderValidator.normalizeRequest(.init(name: "Offline catalog",
-            baseUrl: "https://example.invalid/v1", manualModelIds: ["probe-vision"]))
+            baseUrl: "https://openrouter.ai/api/v1", manualModelIds: ["probe-vision"]))
         _ = try await facade.saveGlobalSettings(values: .init([.visionOCREnabled: "false", .paddleOCREnabled: "false"]),
             customProviders: [provider])
         let project = try await facade.createProject(name: "Offline", description: "")

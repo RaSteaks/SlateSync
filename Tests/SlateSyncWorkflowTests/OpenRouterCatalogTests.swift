@@ -11,13 +11,12 @@ final class OpenRouterCatalogTests: XCTestCase {
     private let curated: Set<String> = ["qwen/qwen3.7-flash", "openai/gpt-5.6-luna", "openai/gpt-5.6-terra"]
     private let manualID = "example/manual-vision"
 
-    func testOpenRouterDefaultsContainOnlyRequestedModelsWithoutChangingOpenAI() {
-        XCTAssertEqual(Set(ProviderCatalog.fixedModels(providerID: "openrouter").map(\.id)), curated)
-        XCTAssertTrue(ProviderCatalog.fixedModels(providerID: "openai").contains { $0.apiId == "gpt-4o-mini" })
-    }
-
     func testDiscoveryDoesNotAutomaticallyAddOtherOpenRouterModels() async throws {
         let registry = ProviderRegistry()
+        // Check the initial directory as well as the projection after a remote refresh.
+        let initial = await registry.publicModels()
+        XCTAssertEqual(Set(initial.filter { $0.providers == ["openrouter"] }.map(\.id)), curated)
+        XCTAssertTrue(initial.contains { $0.providers == ["openai"] && $0.apiId == "gpt-4o-mini" })
         let discovery = ModelDiscoveryService(registry: registry, transport: ReviewCatalogTransport())
         let result = try await discovery.discover(providerID: "openrouter", forceRefresh: true)
         XCTAssertEqual(Set((result.models + (result.pendingModels ?? [])).map(\.id)), curated)
@@ -78,15 +77,6 @@ final class OpenRouterCatalogTests: XCTestCase {
             _ = try await registry.resolveModel(providerID: "openrouter", modelID: manualID)
             XCTFail("Remote vision metadata cannot replace a failed explicit probe")
         } catch { XCTAssertEqual((error as? SlateSyncError)?.code, RecognitionFailure.unsupportedModel.code) }
-    }
-
-    func testCustomEndpointStillDiscoversAdditionalModels() async throws {
-        let provider = try CustomProviderValidator.normalizeRequest(.init(name: "Custom review",
-            baseUrl: "https://openrouter.ai/api/v1"))
-        let registry = ProviderRegistry(customProviders: [provider])
-        let discovery = ModelDiscoveryService(registry: registry, transport: ReviewCatalogTransport())
-        let result = try await discovery.discover(providerID: provider.id)
-        XCTAssertTrue((result.models + (result.pendingModels ?? [])).contains { $0.id == manualID })
     }
 
     private func makeFacade(root: URL, transport: ReviewCatalogTransport) -> SlateSyncWorkflowFacade {

@@ -104,6 +104,14 @@ final class GlobalSettingsTests: XCTestCase {
     func testURLAndNumericValidationRejectUnsafeValues() {
         XCTAssertThrowsError(try GlobalSettingsPatch(rawValues: ["OPENAI_BASE_URL": "file:///tmp/key"]))
         XCTAssertThrowsError(try GlobalSettingsPatch(rawValues: ["OPENAI_BASE_URL": "https://user:pass@example.test/v1"]))
+        // Validate each request limit at the patch boundary. The settings form covers
+        // keeping a rejected draft editable and leaving the persisted value intact.
+        for (key, value) in [("MODEL_REQUEST_TIMEOUT_MS", "29999"), ("MODEL_REQUEST_MAX_RETRIES", "4"),
+                             ("MODEL_PAGE_CONCURRENCY", "0"), ("MAX_CONCURRENT_RECOGNITIONS", "17")] {
+            XCTAssertThrowsError(try GlobalSettingsPatch(rawValues: [key: value]), key) { error in
+                XCTAssertEqual((error as? SlateSyncError)?.code, "GLOBAL_CONFIG_INVALID", key)
+            }
+        }
         XCTAssertThrowsError(try GlobalSettingsPatch(rawValues: ["MAX_BODY_MB": "201"]))
         XCTAssertThrowsError(try GlobalSettingsPatch(rawValues: ["VISIONOCR_TIMEOUT_MS": "9000"]))
     }

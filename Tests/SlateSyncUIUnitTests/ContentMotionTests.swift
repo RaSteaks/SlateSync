@@ -1,5 +1,4 @@
 import AppKit
-import QuartzCore
 @testable import SlateSyncUI
 import SwiftUI
 import XCTest
@@ -289,60 +288,6 @@ final class ContentMotionTests: XCTestCase {
         XCTAssertTrue(shield.acceptsFirstResponder)
         shield.setBlocked(false)
         XCTAssertNil(shield.hitTest(CGPoint(x: 20, y: 20)))
-    }
-
-    func testComparisonHandoffHasOneContinuousSharedEdge() {
-        for width: CGFloat in [400, 900, 1_200] {
-            let bounds = CGRect(x: 17, y: 9, width: width, height: 600)
-            for progress: CGFloat in [0, 0.1, 0.25, 0.5, 0.9, 1] {
-                let frames = WorkspaceResultLayout.frames(in: bounds, originalProgress: progress)
-                XCTAssertEqual(frames.result.maxX, bounds.maxX, accuracy: 0.001)
-                if width >= 900 {
-                    XCTAssertEqual(frames.result.minX, frames.original.maxX, accuracy: 0.001)
-                } else {
-                    XCTAssertEqual(frames.result, bounds, "Narrow originals overlay a stationary editor")
-                }
-            }
-        }
-    }
-
-    func testPageHandoffOnlyRunsForNewImagesAndCanBeReduced() throws {
-        let view = MediaPreviewImage.ImageView()
-        let first = image(.blue)
-        let second = image(.red)
-        view.setImage(first, animated: true)
-        XCTAssertNil(view.imageLayer.animation(forKey: kCATransition), "Initial content does not add a second reveal")
-        view.setImage(second, animated: true)
-        assertSharedTiming(try XCTUnwrap(view.imageLayer.animation(forKey: kCATransition)))
-        assertSharedTiming(try XCTUnwrap(view.imageLayer.animation(forKey: "page.arrival")))
-        view.finishHandoff()
-        view.setImage(second, animated: true)
-        XCTAssertNil(view.imageLayer.animation(forKey: kCATransition), "Layout-only updates cannot restart motion")
-        view.setImage(first, animated: false)
-        XCTAssertTrue(view.imageLayer.animationKeys()?.isEmpty ?? true)
-        view.setImage(nil, animated: true)
-        XCTAssertNil(view.imageLayer.contents)
-    }
-
-    private func image(_ color: NSColor) -> NSImage {
-        NSImage(size: CGSize(width: 100, height: 100), flipped: false) { rect in
-            color.setFill(); rect.fill(); return true
-        }
-    }
-
-    private func assertSharedTiming(_ animation: CAAnimation, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(animation.duration, SlateMotion.handoffDuration, file: file, line: line)
-        guard let timing = animation.timingFunction else {
-            XCTFail("Motion must use the shared Bézier timing function", file: file, line: line)
-            return
-        }
-        var point = [Float](repeating: 0, count: 2)
-        timing.getControlPoint(at: 1, values: &point)
-        XCTAssertEqual(point[0], 0.4, accuracy: 0.001, file: file, line: line)
-        XCTAssertEqual(point[1], 0, accuracy: 0.001, file: file, line: line)
-        timing.getControlPoint(at: 2, values: &point)
-        XCTAssertEqual(point[0], 0.2, accuracy: 0.001, file: file, line: line)
-        XCTAssertEqual(point[1], 1, accuracy: 0.001, file: file, line: line)
     }
 
     private func trailingBrightness(of host: NSView) throws -> CGFloat {
