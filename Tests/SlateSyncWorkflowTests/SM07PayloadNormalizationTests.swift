@@ -11,7 +11,7 @@ import XCTest
 
     func testPRM01PRM02PRM03PRM04PromptOrderAndSchemas() throws {
         let prompt = RecognitionPrompts.compose(base: "SYSTEM", customPrompt: "  中文😀  ", slateCSV: [.init(materialKey: "A:1:2", scene: "001", shot: "02", take: "03", comments: .passed)], fieldFormats: .init(scene: "XXXX", shot: "X", take: "XXXXXX"), comments: .init(goodTake: "GOOD", holdTake: "KEEP"), scenarioInstruction: "\n\nSCENARIO")
-        let ordered = ["SYSTEM", "项目背景补充", "中文😀", "高可信度场记记录", "素材=A:1:2", "输出位宽配置", "Resolve Comments", "SCENARIO"]
+        let ordered = ["SYSTEM", "项目背景补充", "中文😀", "素材=A:1:2", "输出位宽配置", "Resolve Comments", "SCENARIO"]
         var last = prompt.startIndex
         for token in ordered { let range = try XCTUnwrap(prompt.range(of: token, range: last..<prompt.endIndex)); last = range.upperBound }
         guard case .object(let full) = RecognitionSchemas.full, case .object(let core) = RecognitionSchemas.core else { return XCTFail() }

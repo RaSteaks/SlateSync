@@ -80,7 +80,9 @@ public enum RecognitionPrompts {
 
     public static func csvContext(_ records: [SlateCsvRecord]) -> String {
         guard !records.isEmpty else { return "" }
-        var lines = ["以下是场记系统导出的高可信度场记记录（Scene/Shot/Take 以场记系统为准）：", ""]
+        // Imported slate data helps locate a clip. The original sheet owns the
+        // transcription; delivery-specific numbering belongs to human review.
+        var lines = ["以下是场记系统导出的参考记录，供定位素材与人工核对：", ""]
         for record in records {
             var fields: [String] = []
             if let value = record.materialKey { fields.append("素材=\(value)") }
@@ -91,7 +93,7 @@ public enum RecognitionPrompts {
             if !fields.isEmpty { lines.append(fields.joined(separator: " ")) }
         }
         lines.append("")
-        lines.append("以上场记记录的 Scene/Shot/Take 是高可信度的。识别场记单图片时，如果图片中的识别结果与场记记录不一致，以场记记录为准修正 Scene/Shot/Take。场记记录中没有的素材，仍按图片识别结果返回。")
+        lines.append("Scene/Shot/Take 优先按纸面原样转录。与参考记录不同的字段保留纸面值，在 warnings 标记素材及分歧字段，交由人工审核修改。纸面无法辨读时保留不确定性。只输出图片中有依据的素材。")
         return lines.joined(separator: "\n")
     }
 
