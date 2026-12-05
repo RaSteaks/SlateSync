@@ -288,6 +288,7 @@ public actor RecognitionCoordinator: RecognitionServing {
                              scenarioInstruction: pageInstructions[page.pageNumber] ?? "",
                              layoutInstruction: artifact.optimization?.instruction(pageNumber: page.pageNumber) ?? "",
                              optimizationIdentity: artifact.optimization?.identity ?? "",
+                             verticalCamera: artifact.verticalCameraPages[page.pageNumber],
                              reviewImageProvider: artifact.optimization?.reviewProvider(page: page,
                                 fullEvidence: artifact.outcome.result?.pages.first(where: { $0.pageNumber == page.pageNumber })?.views.first,
                                 originalEvidence: core))
@@ -431,7 +432,7 @@ public actor RecognitionCoordinator: RecognitionServing {
     }
 
     private nonisolated static func persisted(_ sheet: RecognitionSheet) -> PersistedRecognitionSheet {
-        .init(sheetTitle: sheet.sheetTitle, records: sheet.records.map { .init(id: $0.id, sourcePage: $0.sourcePage, cardNumber: $0.cardNumber, videoCode: $0.videoCode, scene: $0.scene, shot: $0.shot, take: $0.take, takeStatus: $0.takeStatus, description: $0.description, comments: $0.comments, shotSize: $0.shotSize, cameraPosition: $0.cameraPosition, confidence: $0.confidence, reviewRequiredFields: $0.reviewRequiredFields) }, warnings: sheet.warnings)
+        .init(sheetTitle: sheet.sheetTitle, records: sheet.records.map { .init(id: $0.id, sourcePage: $0.sourcePage, cardNumber: $0.cardNumber, videoCode: $0.videoCode, scene: $0.scene, shot: $0.shot, take: $0.take, takeStatus: $0.takeStatus, description: $0.description, comments: $0.comments, shotSize: $0.shotSize, cameraPosition: $0.cameraPosition, confidence: $0.confidence, reviewRequiredFields: $0.reviewRequiredFields, takeCandidates: $0.takeCandidates) }, warnings: sheet.warnings)
     }
 
     private nonisolated static func nonempty(_ value: String?) -> String? {

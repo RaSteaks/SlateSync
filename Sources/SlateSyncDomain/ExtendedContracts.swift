@@ -112,6 +112,7 @@ public struct RecognitionRecord: Codable, Hashable, Sendable {
     public let shotSize: String?
     public let cameraPosition: String?
     public let confidence: RecognitionConfidence
+    public let takeCandidates: [String]?
     public let reviewRequiredFields: [String]?
 
     public init(
@@ -128,7 +129,7 @@ public struct RecognitionRecord: Codable, Hashable, Sendable {
         shotSize: String? = nil,
         cameraPosition: String? = nil,
         confidence: RecognitionConfidence,
-        reviewRequiredFields: [String]? = nil
+        reviewRequiredFields: [String]? = nil, takeCandidates: [String]? = nil
     ) {
         self.id = id
         self.sourcePage = sourcePage
@@ -143,6 +144,7 @@ public struct RecognitionRecord: Codable, Hashable, Sendable {
         self.shotSize = shotSize
         self.cameraPosition = cameraPosition
         self.confidence = confidence
+        self.takeCandidates = takeCandidates
         self.reviewRequiredFields = reviewRequiredFields
     }
 }
@@ -160,10 +162,12 @@ public struct PersistedRecognitionRecord: Codable, Hashable, Sendable {
     public let comments: String?
     public let shotSize: String?
     public let cameraPosition: String?
+    public let sourceSelection: ResolveSourceIdentity?
     public let sourceFileName: String?
     public let cameraFps: String?
     public let shootDay: String?
     public let confidence: RecognitionConfidence?
+    public let takeCandidates: [String]?
     public let reviewRequiredFields: [String]?
 
     public init(
@@ -179,9 +183,9 @@ public struct PersistedRecognitionRecord: Codable, Hashable, Sendable {
         comments: String? = nil,
         shotSize: String? = nil,
         cameraPosition: String? = nil,
-        sourceFileName: String? = nil, cameraFps: String? = nil, shootDay: String? = nil,
+        sourceSelection: ResolveSourceIdentity? = nil, sourceFileName: String? = nil, cameraFps: String? = nil, shootDay: String? = nil,
         confidence: RecognitionConfidence? = nil,
-        reviewRequiredFields: [String]? = nil
+        reviewRequiredFields: [String]? = nil, takeCandidates: [String]? = nil
     ) {
         self.id = id
         self.sourcePage = sourcePage
@@ -195,10 +199,12 @@ public struct PersistedRecognitionRecord: Codable, Hashable, Sendable {
         self.comments = comments
         self.shotSize = shotSize
         self.cameraPosition = cameraPosition
+        self.sourceSelection = sourceSelection
         self.sourceFileName = sourceFileName
         self.cameraFps = cameraFps
         self.shootDay = shootDay
         self.confidence = confidence
+        self.takeCandidates = takeCandidates
         self.reviewRequiredFields = reviewRequiredFields
     }
 }

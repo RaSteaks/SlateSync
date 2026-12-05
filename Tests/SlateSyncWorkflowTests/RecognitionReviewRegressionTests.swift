@@ -33,18 +33,27 @@ final class RecognitionReviewRegressionTests: XCTestCase {
 
     func testApplyReviewKeepsFirstDuplicateReviewKeyAndWarns() {
         let primary = RecognitionSheet(records: [record(id: "p", card: "A001", clip: "C001", scene: "001", shot: "01", take: "01")])
-        let audit = RecognitionSheet(records: [record(id: "a", card: "A001", clip: "C001", scene: "002", shot: "01", take: "01")])
+        let audit = RecognitionSheet(records: [record(id: "a", card: "A001", clip: "C001", scene: "002", shot: "01", take: "02")])
         let merge = RecognitionPostprocessor.mergeHighAccuracy(primary, audit)
         XCTAssertEqual(merge.conflicts.count, 1)
         // Keep the first record identity, but conflicting duplicate readings
         // cannot turn response ordering into a successful field adjudication.
         let review = RecognitionSheet(records: [
             record(id: "r1", card: "A001", clip: "C001", scene: "101", shot: "01", take: "01"),
-            record(id: "r2", card: "A001", clip: "C001", scene: "202", shot: "01", take: "01"),
+            record(id: "r2", card: "A001", clip: "C001", scene: "202", shot: "01", take: "03"),
         ])
         let reviewed = RecognitionPostprocessor.applyReview(merge, review: review)
+        XCTAssertEqual(reviewed.records.first?.takeCandidates, ["01", "02", "03"])
+        XCTAssertNil(reviewed.records.first?.take)
+        let resolved = RecognitionPostprocessor.applyReview(merge, review: primary)
+        XCTAssertNil(resolved.records.first?.takeCandidates)
+        XCTAssertEqual(resolved.records.first?.take, "01")
         XCTAssertNil(reviewed.records.first?.scene)
         XCTAssertTrue(reviewed.records.first?.reviewRequiredFields?.contains("scene") == true)
+        // Opposing readings may come from duplicates entirely inside the audit pass.
+        let auditConflict = RecognitionPostprocessor.mergeHighAccuracy(primary, .init(records: [primary.records[0], audit.records[0]]))
+        let uncertain = RecognitionPostprocessor.applyReview(auditConflict, review: .init(records: []))
+        XCTAssertEqual(uncertain.records.first?.takeCandidates, ["01", "02"])
         XCTAssertTrue(reviewed.warnings.contains { $0.contains("重复") && $0.contains("冲突") })
     }
 
@@ -101,7 +110,7 @@ final class RecognitionReviewRegressionTests: XCTestCase {
         XCTAssertEqual(inherited.shot, "01")
     }
 
-    func testRepairGroupsAlsoTiebreakBySourceIndex() {
+    func testRepairGroupsAlsoTiebreakBySourceIndex() throws {
         // The repair pass groups by card identity and sorts by clip ordinal;
         // duplicate clips must keep input order there too.
         let sandwich = [
@@ -114,5 +123,14 @@ final class RecognitionReviewRegressionTests: XCTestCase {
         XCTAssertEqual(repaired?.shot, "17")
         XCTAssertEqual(repaired?.take, "02")
         XCTAssertTrue(merged.warnings.contains { $0.contains("校正") }, "夹心行应被校正：\(merged.warnings)")
+        // A subdivided Take is deliberate, even between two ordinary numbers.
+        let input = JSONValue.object(["records": .array([.object([
+            "cardNumber": .string("A1"), "videoCode": .string("C002"),
+            "scene": .string("001"), "shot": .string("17"), "take": .string("1-2")
+        ])])])
+        let compound = try XCTUnwrap(RecognitionNormalizer.normalize(input, pageNumber: 1).records.first)
+        let kept = RecognitionPostprocessor.mergePages([(1, .init(records: [sandwich[0], compound, sandwich[2]]))],
+                                                        accuracy: .standard, formats: .init())
+        XCTAssertEqual(kept.records[1].take, "1-2")
     }
 }

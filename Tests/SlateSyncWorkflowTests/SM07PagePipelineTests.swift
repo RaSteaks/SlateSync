@@ -4,6 +4,14 @@ import SlateSyncDomain
 import XCTest
 
 private actor SM07PipelineTransport: ProviderHTTPTransporting {
+    let fixedContent: String?
+    let inventory: String?
+    let rejectsInventoryFormat: Bool
+    init(fixedContent: String? = nil, inventory: String? = nil, rejectsInventoryFormat: Bool = false) {
+        self.fixedContent = fixedContent
+        self.inventory = inventory
+        self.rejectsInventoryFormat = rejectsInventoryFormat
+    }
     var calls = 0
     var active = 0
     var maximumActive = 0
@@ -15,7 +23,12 @@ private actor SM07PipelineTransport: ProviderHTTPTransporting {
         try await Task.sleep(for: .milliseconds(5))
         let bodyText = String(data: request.body ?? Data(), encoding: .utf8) ?? ""
         let scene = bodyText.contains("冲突复核") ? "003" : bodyText.contains("核心字段查漏") ? "002" : "001"
-        let content = #"{"sheetTitle":"sheet","records":[{"cardNumber":"A001","videoCode":"C001","scene":"SCENE","shot":"1","take":"1","takeStatus":"过","description":null,"comments":null,"shotSize":null,"cameraPosition":null,"confidence":"high"}],"warnings":[]}"#.replacingOccurrences(of: "SCENE", with: scene)
+        let isInventory = bodyText.contains(VerticalCameraInventory.system)
+        if isInventory && rejectsInventoryFormat {
+            return .init(status: 422, body: Data(#"{"error":{"message":"Unsupported response_format json_schema"}}"#.utf8))
+        }
+        let fixture = isInventory ? inventory : fixedContent
+        let content = fixture ?? #"{"sheetTitle":"sheet","records":[{"cardNumber":"A001","videoCode":"C001","scene":"SCENE","shot":"1","take":"1","takeStatus":"过","description":null,"comments":null,"shotSize":null,"cameraPosition":null,"confidence":"high"}],"warnings":[]}"#.replacingOccurrences(of: "SCENE", with: scene)
         let response = #"{"output_text":"TEXT","usage":{"input_tokens":1,"output_tokens":2}}"#.replacingOccurrences(of: "TEXT", with: content.replacingOccurrences(of: "\"", with: "\\\""))
         return .init(status: 200, body: Data(response.utf8))
     }
@@ -23,6 +36,46 @@ private actor SM07PipelineTransport: ProviderHTTPTransporting {
 }
 
 @MainActor final class SM07PagePipelineTests: XCTestCase {
+    func testVerticalCameraBindingEntersBothStandardAndIndependentAudit() async throws {
+        let main = #"{"records":[{"cardNumber":"C018","videoCode":"C015","scene":"50","shot":"2","take":"1"},{"cardNumber":"C018","videoCode":"C005","scene":"50","shot":"2","take":"1"}]}"#
+        let ledger = #"{"cameraRolls":{"A":["A023"],"C":["C018"]},"cells":[{"sourceCell":"2A","videoCode":"A015"},{"sourceCell":"2C","videoCode":"C005"}]}"#
+        let index = try PreparedImage(jpeg: Data([255,216,255,9,255,217]), width: 10, height: 10)
+        let full = try image()
+        let page = RecognitionPageInput(pageNumber: 1, views: [.init(viewIndex: 0, viewType: .full, image: full)],
+                                        verticalCamera: .init(image: index, groupCount: 2))
+        for accuracy in [ProjectSettings.AccuracyMode.standard, .high] {
+            let transport = SM07PipelineTransport(fixedContent: main, inventory: ledger)
+            let client = ProviderRecognitionClient(transport: transport)
+            let result = try await RecognitionPagePipeline(client: client).run(pages: [page], provider: provider(), model: model(),
+                accuracy: accuracy, formats: .init(), prompts: ("primary","audit","review"), filename: "vertical")
+            XCTAssertEqual(result.result.records.map(\.cardNumber), ["A023","C018"])
+            XCTAssertEqual(result.result.records.map(\.shot), ["02","02"])
+            let bodies = await transport.bodies
+            XCTAssertEqual(bodies.count, accuracy == .standard ? 2 : 3)
+            let all = try bodies.map { body -> [String] in
+                let root = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let input = try XCTUnwrap(root["input"] as? [[String: Any]])
+                return input.flatMap { ($0["content"] as? [[String: Any]])?.compactMap { $0["image_url"] as? String } ?? [] }
+            }
+            XCTAssertEqual(all.filter { $0 == [index.dataURL] }.count, 1)
+            XCTAssertEqual(all.filter { $0 == [full.dataURL] }.count, bodies.count - 1)
+            await client.close()
+        }
+        // An unreadable check preserves the main fields, withholds the reel,
+        // and cannot trigger a second verification call.
+        for rejectsFormat in [false, true] {
+            let transport = SM07PipelineTransport(fixedContent: main, inventory: "{}", rejectsInventoryFormat: rejectsFormat)
+            let client = ProviderRecognitionClient(transport: transport)
+            let held = try await RecognitionPagePipeline(client: client).run(pages: [page], provider: provider(), model: model(),
+                accuracy: .standard, formats: .init(), prompts: ("p","a","r"), filename: "vertical")
+            XCTAssertEqual(held.result.records.map(\.cardNumber), [nil,nil])
+            XCTAssertEqual(held.result.records.map(\.take), ["01","01"])
+            let calls = await transport.calls
+            XCTAssertEqual(calls, 2)
+            await client.close()
+        }
+    }
+
     // Exercise extraction and page-local failover through the real pipeline with an offline transport.
     func testLengthTruncationRetriesOnlyAffectedPageOnVerifiedBackup() async throws {
         let primaryID = "openai-compatible:123e4567-e89b-42d3-a456-426614174000"

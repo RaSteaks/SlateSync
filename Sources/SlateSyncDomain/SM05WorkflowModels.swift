@@ -1,5 +1,40 @@
 import Foundation
 
+/// Frozen identity from the imported template. CSV row numbers are only for
+/// display; reordering or replacing a template must never redirect a decision.
+public struct ResolveSourceIdentity: Codable, Hashable, Sendable {
+    public let file: String
+    public let path: String
+    public let day: String
+    public let startTC: String
+    public init(file: String, path: String, day: String, startTC: String) {
+        self.file = file
+        self.path = path
+        self.day = day
+        self.startTC = startTC
+    }
+}
+
+public struct ResolveSourceOption: Codable, Hashable, Sendable {
+    public let row: Int
+    public let identity: ResolveSourceIdentity
+    public let selectable: Bool
+    public init(row: Int, identity: ResolveSourceIdentity, selectable: Bool) {
+        self.row = row
+        self.identity = identity
+        self.selectable = selectable
+    }
+}
+
+public struct ResolveTakeConflict: Codable, Hashable, Sendable {
+    public let records: [Int]
+    public let values: [String]
+    public init(records: [Int], values: [String]) {
+        self.records = records
+        self.values = values
+    }
+}
+
 /// One immutable set of recognized slate fields consumed by Resolve export.
 /// The export layer deliberately ignores free-form OCR comments when deriving
 /// Resolve's strict take-status marker.
@@ -10,6 +45,8 @@ public struct ResolveSlateRecord: Codable, Hashable, Sendable {
     public var shot: String?
     public var take: String?
     public var takeStatus: TakeStatus?
+    public var sourceSelection: ResolveSourceIdentity?
+    public var takeCandidates: [String]?
     public var sourceFileName: String?
     public var cameraFps: String?
     public var shootDay: String?
@@ -26,7 +63,7 @@ public struct ResolveSlateRecord: Codable, Hashable, Sendable {
         takeStatus: TakeStatus? = nil,
         goodTake: Bool? = nil,
         comments: String? = nil, sourceFileName: String? = nil, cameraFps: String? = nil, shootDay: String? = nil,
-        reviewRequiredFields: [String] = []
+        reviewRequiredFields: [String] = [], sourceSelection: ResolveSourceIdentity? = nil, takeCandidates: [String]? = nil
     ) {
         self.cardNumber = cardNumber
         self.videoCode = videoCode
@@ -37,6 +74,8 @@ public struct ResolveSlateRecord: Codable, Hashable, Sendable {
         self.sourceFileName = sourceFileName; self.cameraFps = cameraFps; self.shootDay = shootDay
         self.goodTake = goodTake
         self.comments = comments
+        self.sourceSelection = sourceSelection
+        self.takeCandidates = takeCandidates
         self.reviewRequiredFields = reviewRequiredFields
     }
 }
@@ -78,6 +117,8 @@ public struct ResolveRecordStatus: Codable, Hashable, Sendable {
     public let fileNames: [String]?
     public let rowIndexes: [Int]?
     public let matchedRows: Int?
+    public let sourceOptions: [ResolveSourceOption]?
+    public let takeConflict: ResolveTakeConflict?
     public let missingFields: [String]?
 
     public init(
@@ -87,7 +128,7 @@ public struct ResolveRecordStatus: Codable, Hashable, Sendable {
         fileNames: [String]? = nil,
         rowIndexes: [Int]? = nil,
         matchedRows: Int? = nil,
-        missingFields: [String]? = nil
+        missingFields: [String]? = nil, sourceOptions: [ResolveSourceOption]? = nil, takeConflict: ResolveTakeConflict? = nil
     ) {
         self.recordIndex = recordIndex
         self.status = status
@@ -95,6 +136,8 @@ public struct ResolveRecordStatus: Codable, Hashable, Sendable {
         self.fileNames = fileNames
         self.rowIndexes = rowIndexes
         self.matchedRows = matchedRows
+        self.sourceOptions = sourceOptions
+        self.takeConflict = takeConflict
         self.missingFields = missingFields
     }
 }

@@ -20,6 +20,8 @@ struct EditableRecognitionRecord: Identifiable, Hashable, Sendable {
     let shotSize: String?
     let cameraPosition: String?
     let confidence: RecognitionConfidence?
+    var sourceSelection: ResolveSourceIdentity?
+    var takeCandidates: [String]?
     var sourceFileName = ""
     var cameraFps = ""
     var shootDay = ""
@@ -32,9 +34,11 @@ struct EditableRecognitionRecord: Identifiable, Hashable, Sendable {
         description = value.description ?? ""; comments = value.comments ?? ""
         shotSize = value.shotSize; cameraPosition = value.cameraPosition
         confidence = value.confidence; reviewRequiredFields = value.reviewRequiredFields
+        takeCandidates = value.takeCandidates
     }
 
     init(_ value: PersistedRecognitionRecord, fallbackID: String) {
+        sourceSelection = value.sourceSelection
         sourceFileName = value.sourceFileName ?? ""; cameraFps = value.cameraFps ?? ""; shootDay = value.shootDay ?? ""
         id = value.id ?? fallbackID; sourcePage = value.sourcePage; cardNumber = value.cardNumber ?? ""
         videoCode = value.videoCode ?? ""; scene = value.scene ?? ""; shot = value.shot ?? ""
@@ -42,6 +46,14 @@ struct EditableRecognitionRecord: Identifiable, Hashable, Sendable {
         description = value.description ?? ""; comments = value.comments ?? ""
         shotSize = value.shotSize; cameraPosition = value.cameraPosition
         confidence = value.confidence; reviewRequiredFields = value.reviewRequiredFields
+        takeCandidates = value.takeCandidates
+    }
+
+    // Show the confirmed source in the existing editable match column.
+    // Clearing it lets the operator reopen a collision without losing other edits.
+    var displayedSourceName: String {
+        guard let sourceSelection else { return sourceFileName }
+        return sourceSelection.path.nilIfEmpty ?? sourceSelection.file
     }
 
     var persisted: PersistedRecognitionRecord {
@@ -58,9 +70,9 @@ struct EditableRecognitionRecord: Identifiable, Hashable, Sendable {
             comments: comments.nilIfEmpty,
             shotSize: shotSize,
             cameraPosition: cameraPosition,
-            sourceFileName: sourceFileName.nilIfEmpty, cameraFps: cameraFps.nilIfEmpty, shootDay: shootDay.nilIfEmpty,
+            sourceSelection: sourceSelection, sourceFileName: sourceFileName.nilIfEmpty, cameraFps: cameraFps.nilIfEmpty, shootDay: shootDay.nilIfEmpty,
             confidence: confidence,
-            reviewRequiredFields: reviewRequiredFields
+            reviewRequiredFields: reviewRequiredFields, takeCandidates: takeCandidates
         )
     }
 }
@@ -493,7 +505,7 @@ public final class RecognitionModel {
     /// marked-text barrier, keyboard semantics and delayed commit behavior.
     public var resultTable: ResolveCSVTable {
         ResolveCSVTable(headers: [L10n.tr("卡号"), L10n.tr("素材编号"), L10n.tr("场"), L10n.tr("镜"), L10n.tr("次"), L10n.tr("状态"), L10n.tr("描述"), L10n.tr("备注"), L10n.tr("匹配文件名"), "Camera FPS", "Shoot Day"],
-            rows: displayedRecords.map { [$0.cardNumber, $0.videoCode, $0.scene, $0.shot, $0.take, $0.takeStatus, $0.description, $0.comments, $0.sourceFileName, $0.cameraFps, $0.shootDay] },
+            rows: displayedRecords.map { [$0.cardNumber, $0.videoCode, $0.scene, $0.shot, $0.take, $0.takeStatus, $0.description, $0.comments, $0.displayedSourceName, $0.cameraFps, $0.shootDay] },
             format: .init())
     }
 
@@ -514,10 +526,34 @@ public final class RecognitionModel {
             let record = row.persisted
             return ResolveSlateRecord(cardNumber: record.cardNumber, videoCode: record.videoCode,
                 scene: record.scene, shot: record.shot, take: record.take, takeStatus: record.takeStatus,
-                comments: record.comments, sourceFileName: record.sourceFileName, cameraFps: record.cameraFps, shootDay: record.shootDay, reviewRequiredFields: record.reviewRequiredFields ?? [])
+                comments: record.comments, sourceFileName: record.sourceFileName, cameraFps: record.cameraFps, shootDay: record.shootDay, reviewRequiredFields: record.reviewRequiredFields ?? [],
+                sourceSelection: record.sourceSelection, takeCandidates: record.takeCandidates)
         }
         projection = records
         return records
+    }
+
+    /// The caller owns the current merge generation. Update a confirmed group
+    /// together so autosave/undo never sees a partially reconciled Take.
+    func confirmTake(_ take: String, conflict: ResolveTakeConflict, commit: ([PersistedRecognitionRecord]) -> Void) {
+        guard !locksDisplayedTask, conflict.values.contains(take),
+              conflict.records.allSatisfy(editableRecords.indices.contains) else { return }
+        for index in conflict.records {
+            editableRecords[index].take = take
+            editableRecords[index].takeCandidates = nil
+            editableRecords[index].reviewRequiredFields?.removeAll { $0 == "take" }
+        }
+        // The result grid may still be mounted behind the CSV tab. These
+        // edits originated outside its native editor and need a new snapshot.
+        resultTableID = UUID()
+        commit(editableRecords.map(\.persisted))
+    }
+
+    func selectSource(_ option: ResolveSourceOption, record: Int, commit: ([PersistedRecognitionRecord]) -> Void) {
+        guard !locksDisplayedTask, option.selectable, editableRecords.indices.contains(record) else { return }
+        editableRecords[record].sourceSelection = option.identity
+        resultTableID = UUID()
+        commit(editableRecords.map(\.persisted))
     }
 
     func update(
@@ -527,12 +563,17 @@ public final class RecognitionModel {
         commit: @MainActor ([PersistedRecognitionRecord]) -> Void
     ) {
         guard let index = editableRecords.firstIndex(where: { $0.id == recordID }) else { return }
+        if path == \.sourceFileName, value == editableRecords[index].displayedSourceName { return }
         if path == \.takeStatus, !value.isEmpty, LegacyTakeStatusAdapter.status(from: value) == nil {
             operation = .failed(.init(code: "TAKE_STATUS", message: L10n.tr("请选择过条、保条、废条或待定。")))
             resultTableID = UUID()
             return
         }
         editableRecords[index][keyPath: path] = path == \.takeStatus ? (LegacyTakeStatusAdapter.status(from: value)?.rawValue ?? "") : value
+        if path == \.take { editableRecords[index].takeCandidates = nil }
+        if path == \.sourceFileName || path == \.cardNumber || path == \.videoCode {
+            editableRecords[index].sourceSelection = nil
+        }
         // Editing a specific core field acknowledges that field only; other
         // automatic repairs retain their review markers across autosave/reopen.
         let fields: [(WritableKeyPath<EditableRecognitionRecord, String>, String)] = [

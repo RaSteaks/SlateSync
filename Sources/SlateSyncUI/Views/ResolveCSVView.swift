@@ -29,11 +29,14 @@ public struct ResolveCSVView: View {
     @State private var warningCells: Set<CSVWorksheetCell> = []
     @State private var issueIndex: Int?
     @State private var showsIssue = false
+    @State private var conflictReview: ConflictReview?
+    @State private var resumeReviewAt: Int?
     @State private var jump: CSVWorksheetJump?
     @State private var activeCell: CSVWorksheetCell?
     @State private var requestsExport = false
     @State private var exportDocument: MetadataDocument?
     @State private var diagnosticReport: WorkflowDiagnosticReport?
+    private let media: MediaInputModel?
     private let recognition: RecognitionModel?
     private let workspace: WorkspaceModel?
     private let onImport: (@MainActor () -> Void)?
@@ -52,13 +55,15 @@ public struct ResolveCSVView: View {
         var row: Int?
         var column: Int?
         var recordIndex: Int?
+        var conflict: ResolveRecordStatus?
     }
 
     public init(
-        model: ResolveCSVModel, recognition: RecognitionModel? = nil, workspace: WorkspaceModel? = nil,
+        model: ResolveCSVModel, recognition: RecognitionModel? = nil, workspace: WorkspaceModel? = nil, media: MediaInputModel? = nil,
         onImport: (@MainActor () -> Void)? = nil, onChooseMediaDirectory: ((@escaping (URL?) -> Void) -> Void)? = nil, onShowResults: (() -> Void)? = nil
     ) {
         self.model = model
+        self.media = media
         self.recognition = recognition
         self.workspace = workspace
         self.onImport = onImport
@@ -214,7 +219,31 @@ public struct ResolveCSVView: View {
             Text(verbatim: exportDocument?.confirmationMessage ?? "")
         }
         .sheet(item: $diagnosticReport) { WorkflowDiagnosticsSheet(report: $0) }
+        .sheet(item: $conflictReview) { review in
+            if let recognition, let workspace {
+                ConflictReviewSheet(status: review.status, records: recognition.editableRecords, document: media?.document) { choice in
+                    guard review.table == model.tableID, review.generation == model.diagnosticsGeneration,
+                          !recognition.locksDisplayedTask, !model.operation.isRunning else { return }
+                    do { try model.flushEditor?(); try recognition.flushEditor?() } catch { model.report(error); return }
+                    guard review.generation == model.diagnosticsGeneration else { return }
+                    resumeReviewAt = issueIndex
+                    switch choice {
+                    case .source(let option):
+                        recognition.selectSource(option, record: review.status.recordIndex, commit: workspace.stageEditedRecords)
+                    case .take(let value):
+                        guard let conflict = review.status.takeConflict else { return }
+                        recognition.confirmTake(value, conflict: conflict, commit: workspace.stageEditedRecords)
+                    }
+                    conflictReview = nil
+                    Task {
+                        guard review.table == model.tableID else { return }
+                        await model.merge(records: recognition.resolveRecords, metadata: workspace.selectedTask?.slateMetadata ?? [], settings: deliverySettings)
+                    }
+                }
+            }
+        }
         .onChange(of: model.diagnosticsGeneration, initial: true) {
+            conflictReview = nil
             indexedGeneration = model.diagnosticsGeneration
             issues = model.lastMergeDiagnostics.map(Self.diagnosticsRows) ?? []
             warningCells = Set(issues.compactMap { issue in
@@ -224,6 +253,10 @@ public struct ResolveCSVView: View {
             issueIndex = nil
             jump = nil
             activeCell = nil
+            if let resumeReviewAt, model.lastMergeDiagnostics != nil {
+                self.resumeReviewAt = nil
+                if !issues.isEmpty { visitIssue(min(resumeReviewAt, issues.count - 1)) }
+            }
         }
         .onChange(of: model.tableID) { _, _ in
             // Confirmation artifacts belong to the original table, never the
@@ -238,6 +271,8 @@ public struct ResolveCSVView: View {
             mediaDirectory = nil
             requestsExport = false
             diagnosticReport = nil
+            conflictReview = nil
+            resumeReviewAt = nil
         }
     }
 
@@ -313,6 +348,11 @@ public struct ResolveCSVView: View {
                 }
                 if let issue {
                     Label(issue.message, systemImage: "exclamationmark.triangle").lineLimit(2).help(issue.message)
+                    if let conflict = issue.conflict, recognition != nil, workspace != nil {
+                        Button(L10n.tr("校对此项…")) {
+                            conflictReview = ConflictReview(status: conflict, table: model.tableID, generation: model.diagnosticsGeneration)
+                        }.disabled(model.operation.isRunning)
+                    }
                     if let record = issue.recordIndex, let onShowResults {
                         Button(L10n.tr("查看识别结果")) {
                             recognition?.requestRecord(record)
@@ -338,8 +378,18 @@ public struct ResolveCSVView: View {
             guard let rows, !rows.isEmpty else { return [DiagnosticRow(message: message, recordIndex: record)] }
             return rows.map { DiagnosticRow(message: message, row: $0, column: column.flatMap { $0 >= 0 ? $0 : nil }, recordIndex: record) }
         }
-        let statusRows = diagnostics.unresolvedStatuses.flatMap { status in
+        let statusRows = diagnostics.unresolvedStatuses.flatMap { status -> [DiagnosticRow] in
             let subject = status.fileName ?? L10n.tr("第 {0} 条", [String(describing: status.recordIndex + 1)])
+            if let options = status.sourceOptions {
+                return [DiagnosticRow(message: L10n.tr("{0} 需要指定素材来源", [subject]), row: options.first?.row,
+                                      recordIndex: status.recordIndex, conflict: status)]
+            }
+            if let take = status.takeConflict {
+                guard take.records.first == status.recordIndex else { return [] }
+                return [DiagnosticRow(message: L10n.tr("{0} 的 Take 有多个读数：{1}", [subject, take.values.joined(separator: " / ")]),
+                                      row: status.rowIndexes?.first, column: columns?.reviewColumn(for: "take"),
+                                      recordIndex: status.recordIndex, conflict: status)]
+            }
             let message: String
             switch status.status {
             case "missing-columns":

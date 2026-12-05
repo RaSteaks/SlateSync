@@ -14,7 +14,7 @@ public enum ProviderPayloadBuilder {
 
     public static func payload(_ request: RecognitionStageRequest, mode: ProviderJSONMode, enforceBudget: Bool = true) throws -> Data {
         let schemaText = String(data: try encoded(request.schema), encoding: .utf8) ?? "{}"
-        let needsPromptSchema = mode != .jsonSchema
+        let needsPromptSchema = mode != .jsonSchema && request.stage != .cameraInventory
         let system: String
         if needsPromptSchema {
             let prefix = request.provider.transport == .responses
@@ -36,6 +36,7 @@ public enum ProviderPayloadBuilder {
     }
 
     public static func userText(_ request: RecognitionStageRequest) -> String {
+        if request.stage == .cameraInventory { return request.userInstruction ?? "" }
         let core = request.stage != .primary
         let count = request.images.count
         let base: String
@@ -54,11 +55,13 @@ public enum ProviderPayloadBuilder {
         let images = request.images.map { image in
             JSONValue.object(["type": .string("input_image"), "image_url": .string(image.dataURL), "detail": .string(request.model.imageDetail.rawValue)])
         }
+        let question = JSONValue.object(["type": .string("input_text"), "text": .string(userText)])
+        let content = request.stage == .cameraInventory ? images + [question] : [question] + images
         var root: [String: JSONValue] = [
-            "model": .string(request.model.apiID), "store": .boolean(false), "max_output_tokens": .number(16_000),
+            "model": .string(request.model.apiID), "store": .boolean(false), "max_output_tokens": .number(request.stage == .cameraInventory ? 4096 : 16_000),
             "input": .array([
                 .object(["role": .string("system"), "content": .string(system)]),
-                .object(["role": .string("user"), "content": .array([.object(["type": .string("input_text"), "text": .string(userText)])] + images)]),
+                .object(["role": .string("user"), "content": .array(content)]),
             ]),
         ]
         if mode == .jsonSchema {
@@ -73,11 +76,13 @@ public enum ProviderPayloadBuilder {
         let images = request.images.map { image in
             JSONValue.object(["type": .string("image_url"), "image_url": .object(["url": .string(image.dataURL), "detail": .string(request.model.imageDetail.rawValue)])])
         }
+        let question = JSONValue.object(["type": .string("text"), "text": .string(userText)])
+        let content = request.stage == .cameraInventory ? images + [question] : [question] + images
         var root: [String: JSONValue] = [
-            "model": .string(request.model.apiID), "stream": .boolean(false), "max_tokens": .number(16_000),
+            "model": .string(request.model.apiID), "stream": .boolean(false), "max_tokens": .number(request.stage == .cameraInventory ? 4096 : 16_000),
             "messages": .array([
                 .object(["role": .string("system"), "content": .string(system)]),
-                .object(["role": .string("user"), "content": .array([.object(["type": .string("text"), "text": .string(userText)])] + images)]),
+                .object(["role": .string("user"), "content": .array(content)]),
             ]),
         ]
         if mode == .jsonSchema {
@@ -114,14 +119,14 @@ public actor ProviderRecognitionClient {
         self.transport = transport; self.compression = compression
     }
 
-    public func recognize(_ request: RecognitionStageRequest) async throws -> RecognitionStageResponse {
+    public func recognize(_ request: RecognitionStageRequest, allowFormatFallback: Bool = true) async throws -> RecognitionStageResponse {
         var mode = request.model.jsonMode
         while true {
             try Task.checkCancellation()
             do {
                 let body = try await fittedPayload(request, mode: mode)
                 let response = try await transport.send(.init(
-                    provider: request.provider, purpose: request.stage == .primary ? .recognition : .probe,
+                    provider: request.provider, purpose: request.stage == .primary || request.stage == .cameraInventory ? .recognition : .probe,
                     method: .post, body: body, timeoutMilliseconds: request.timeoutMilliseconds,
                     maximumTimeoutRetries: request.maximumTimeoutRetries
                 ))
@@ -132,7 +137,7 @@ public actor ProviderRecognitionClient {
             } catch is CancellationError {
                 throw RecognitionFailure.canceled
             } catch let error as SlateSyncError {
-                guard let next = Self.nextMode(mode, error: error) else { throw error }
+                guard allowFormatFallback, let next = Self.nextMode(mode, error: error) else { throw error }
                 mode = next
             }
         }
@@ -146,13 +151,14 @@ public actor ProviderRecognitionClient {
     ) async throws -> (value: Value, response: RecognitionStageResponse, actions: [RepairAction]) {
         var mode = request.model.jsonMode
         var repairRetryUsed = false
+        var attempt = request
         while true {
             try Task.checkCancellation()
             do {
-                let body = try await fittedPayload(request, mode: mode)
+                let body = try await fittedPayload(attempt, mode: mode)
                 let wire = try await transport.send(.init(
                     provider: request.provider,
-                    purpose: request.stage == .primary ? .recognition : .probe,
+                    purpose: request.stage == .primary || request.stage == .cameraInventory ? .recognition : .probe,
                     method: .post, body: body, timeoutMilliseconds: request.timeoutMilliseconds,
                     maximumTimeoutRetries: request.maximumTimeoutRetries
                 ))
@@ -166,6 +172,16 @@ public actor ProviderRecognitionClient {
                 } catch {
                     if !repairRetryUsed {
                         repairRetryUsed = true
+                        // JSON-object mode accepts {} on the wire. Repeating identical
+                        // instructions can deterministically produce the same empty reply.
+                        if mode == .jsonObject, request.stage == .primary {
+                            let reminder = "上次回答未提供可解析的场记记录。请重新查看原图，按从上到下的顺序转录有手写视频码的素材。回答的最外层必须包含 records 数组，每个元素是一条素材记录。"
+                            attempt = .init(provider: request.provider, model: request.model, stage: request.stage,
+                                filename: request.filename, providerImages: request.images, systemPrompt: request.systemPrompt,
+                                userInstruction: [request.userInstruction, reminder].compactMap { $0 }.joined(separator: "\n\n"),
+                                schema: request.schema, timeoutMilliseconds: request.timeoutMilliseconds,
+                                maximumTimeoutRetries: request.maximumTimeoutRetries, maximumRequestBytes: request.maximumRequestBytes)
+                        }
                         continue
                     }
                     throw error

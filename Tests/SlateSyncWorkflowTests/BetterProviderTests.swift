@@ -11,6 +11,7 @@ private actor BetterProviderTransport: ProviderHTTPTransporting {
     let failPageTwoOnce: Bool
     private(set) var calls: [String: Int] = [:]
     private(set) var pageCalls: [Int: Int] = [:]
+    private(set) var attempts: [Data] = []
 
     init(failingProvider: String? = nil, failingBackupProvider: String? = nil,
          canceledProvider: String? = nil, malformedFirst: Bool = false,
@@ -24,6 +25,7 @@ private actor BetterProviderTransport: ProviderHTTPTransporting {
 
     func send(_ request: ProviderTransportRequest) throws -> ProviderTransportResponse {
         let id = request.provider.id
+        if malformedFirst, let body = request.body { attempts.append(body) }
         calls[id, default: 0] += 1
         let body = request.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let page = body.contains("第 2/2 页") ? 2 : 1
@@ -271,16 +273,23 @@ final class BetterProviderTests: XCTestCase {
     }
 
     func testStageParsingResendsAtMostOnce() async throws {
-        let transport = BetterProviderTransport(malformedFirst: true)
-        let client = ProviderRecognitionClient(transport: transport)
         let provider = descriptor("primary")
-        let request = try stageRequest(provider)
-        let result = try await client.recognizeStructured(request) { value in
-            try RecognitionNormalizer.normalize(value, pageNumber: 1)
+        for mode in [ProviderJSONMode.jsonSchema, .jsonObject] {
+            let transport = BetterProviderTransport(malformedFirst: true)
+            let client = ProviderRecognitionClient(transport: transport)
+            let request = try stageRequest(provider, mode: mode)
+            let result = try await client.recognizeStructured(request) { value in
+                try RecognitionNormalizer.normalize(value, pageNumber: 1)
+            }
+            XCTAssertEqual(result.value.records.count, 1)
+            let attempts = await transport.attempts
+            XCTAssertEqual(attempts.count, 2)
+            // Object-mode recovery must give the model new information within
+            // the existing retry budget. Schema-mode requests retain the contract.
+            let first = try JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(attempts.first))
+            let last = try JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(attempts.last))
+            XCTAssertEqual(first == last, mode == .jsonSchema)
         }
-        XCTAssertEqual(result.value.records.count, 1)
-        let count = await transport.calls["primary"]
-        XCTAssertEqual(count, 2)
     }
 
     func testServiceFailureMovesQueuedPagesToVerifiedBackup() async throws {
@@ -443,10 +452,10 @@ final class BetterProviderTests: XCTestCase {
             transport: .chatCompletions, credentialRequired: false)
     }
 
-    private func stageRequest(_ provider: ProviderDescriptor) throws -> RecognitionStageRequest {
+    private func stageRequest(_ provider: ProviderDescriptor, mode: ProviderJSONMode = .jsonSchema) throws -> RecognitionStageRequest {
         let image = try PreparedImage(jpeg: Data([0xff, 0xd8, 0xff, 0xd9]), width: 1, height: 1)
         let model = ResolvedModel(publicID: "vision", apiID: "vision", providerID: provider.id,
-            label: "vision", capabilityStatus: .verified)
+            label: "vision", jsonMode: mode, capabilityStatus: .verified)
         return .init(provider: provider, model: model, stage: .primary,
             filename: "fixture.jpg", images: [image], systemPrompt: "JSON",
             schema: RecognitionSchemas.full)

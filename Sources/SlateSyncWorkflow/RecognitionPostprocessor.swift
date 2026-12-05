@@ -17,21 +17,29 @@ public enum RecognitionPostprocessor {
     public static func mergePages(
         _ pages: [(pageNumber: Int, sheet: RecognitionSheet)],
         accuracy: ProjectSettings.AccuracyMode,
-        formats: ResolveFieldFormats
+        formats: ResolveFieldFormats,
+        verifiedCameras: [Int: [String?]] = [:]
     ) -> RecognitionSheet {
         var records: [RecognitionRecord] = []
         var warnings: [String] = []
         var title: String?
+        var bindings: [(Int, String?)] = []
         for page in pages.sorted(by: { $0.pageNumber < $1.pageNumber }) {
             if title == nil { title = page.sheet.sheetTitle }
             if page.sheet.records.isEmpty { warnings.append("第 \(page.pageNumber) 页未识别到任何视频码。") }
             for (index, source) in page.sheet.records.enumerated() {
+                if let reels = verifiedCameras[page.pageNumber] {
+                    bindings.append((records.count, reels.count == page.sheet.records.count ? reels[index] : nil))
+                }
                 records.append(copy(source, id: "record-page-\(page.pageNumber)-\(index)", sourcePage: page.pageNumber))
             }
             warnings += page.sheet.warnings.map { "第 \(page.pageNumber) 页：\($0)" }
         }
         inherit(&records, warnings: &warnings)
         repair(&records, warnings: &warnings)
+        // The identity-only check must not change which Scene/Shot/Take the
+        // standard transcription and its existing inheritance/repair produced.
+        for (index, reel) in bindings { records[index] = binding(records[index], to: reel) }
         validate(records, accuracy: accuracy, warnings: &warnings)
         return RecognitionNormalizer.format(.init(sheetTitle: title, records: records, warnings: warnings), formats: formats)
     }
@@ -71,6 +79,9 @@ public enum RecognitionPostprocessor {
         }
         // Disagreement inside either pass is as important as disagreement
         // between passes. It must request a third reading, never first-wins.
+        let auditByKey = Dictionary(uniqueKeysWithValues: audit.records.compactMap { record in
+            RecognitionNormalizer.materialKey(record).map { ($0, record) }
+        })
         var requiredByKey: [String: Set<String>] = [:]
         for record in primary.records + audit.records {
             guard let key = RecognitionNormalizer.materialKey(record), let required = record.reviewRequiredFields else { continue }
@@ -89,7 +100,7 @@ public enum RecognitionPostprocessor {
                 conflicts[index] = .init(key: key, fields: Array(Set(previous.fields + fields)).sorted(), primary: previous.primary, audit: previous.audit)
             } else {
                 conflictIndexes[key] = conflicts.count
-                conflicts.append(.init(key: key, fields: fields, primary: record, audit: record))
+                conflicts.append(.init(key: key, fields: fields, primary: record, audit: auditByKey[key] ?? record))
             }
         }
         // Old compareMaterialRecords sorted missing keys last and, being a
@@ -130,6 +141,16 @@ public enum RecognitionPostprocessor {
                 else { record = setting(record, field, value: nil); unresolved.append(field) }
             }
             record = copy(record, reviewRequired: (record.reviewRequiredFields ?? []).filter { !conflict.fields.contains($0) })
+            // A failed third reading leaves the actual competing readings
+            // available for manual review. A successful one retires them.
+            if conflict.fields.contains("take") {
+                var values = Set<String>()
+                for reading in [conflict.primary, conflict.audit, reviewed[conflict.key]].compactMap({ $0 }) {
+                    values.formUnion(reading.takeCandidates ?? [])
+                    if let take = reading.take { values.insert(take) }
+                }
+                record = copy(record, takeCandidates: .some(unresolved.contains("take") && values.count > 1 ? values.sorted() : nil))
+            }
             record = lower(record, fields: unresolved)
             records[index] = record
             warnings.append(unresolved.isEmpty ? "\(conflict.key) 的识别冲突已采用第三次定向复核结果。" : "\(conflict.key) 的冲突字段最终仍无法确认，已留空，请人工核对。")
@@ -142,7 +163,7 @@ public enum RecognitionPostprocessor {
             // fields. Keep third-pass unknowns blank instead of reviving audit guesses.
             let fields = ["scene", "shot", "take", "takeStatus"]
             for field in fields { record = setting(record, field, value: core(checked, field)) }
-            record = copy(record, reviewRequired: checked.reviewRequiredFields)
+            record = copy(record, reviewRequired: checked.reviewRequiredFields, takeCandidates: .some(checked.takeCandidates))
             records[index] = lower(record, fields: fields.filter { core(checked, $0) == nil })
             warnings.append("\(key) 已由最终定向复核确认存在，保留为查漏补回记录，请人工复核场/镜/次。")
         }
@@ -162,6 +183,10 @@ public enum RecognitionPostprocessor {
                 let left = core(first, field), right = core(record, field)
                 if let left, let right, left != right { conflicts.insert(field) }
                 if left == nil, !conflicts.contains(field) { first = setting(first, field, value: right) }
+            }
+            if conflicts.contains("take") {
+                let values = Set((first.takeCandidates ?? []) + (record.takeCandidates ?? []) + [first.take, record.take].compactMap { $0 })
+                first = copy(first, takeCandidates: values.sorted())
             }
             for field in conflicts { first = setting(first, field, value: nil) }
             records[index] = lower(first, fields: Array(conflicts))
@@ -217,6 +242,7 @@ public enum RecognitionPostprocessor {
                           RecognitionNormalizer.videoOrdinal(c.videoCode) == RecognitionNormalizer.videoOrdinal(b.videoCode)! + 1,
                           a.scene != nil, a.scene == b.scene, b.scene == c.scene, a.shot != nil, a.shot == c.shot,
                           let firstTake = Int(a.take ?? ""), Int(c.take ?? "") == firstTake + 2,
+                          ResolveCSVNormalization.compoundTake(b.take) == nil,
                           !(b.reviewRequiredFields ?? []).contains(where: { ["shot", "take"].contains($0) }) else { continue }
                     let expected = String(format: "%02d", firstTake + 1)
                     if b.shot != a.shot || b.take != expected {
@@ -288,10 +314,21 @@ public enum RecognitionPostprocessor {
         let required = Array(Set((record.reviewRequiredFields ?? []) + fields)).sorted()
         return copy(record, confidence: record.confidence == .high ? .medium : record.confidence, reviewRequired: required.isEmpty ? nil : required)
     }
-    private static func copy(_ r: RecognitionRecord, id: String? = nil, sourcePage: Int? = nil, scene: String?? = nil, shot: String?? = nil, take: String?? = nil, status: TakeStatus?? = nil, confidence: RecognitionConfidence? = nil, reviewRequired: [String]?? = nil) -> RecognitionRecord {
-        .init(id: id ?? r.id, sourcePage: sourcePage ?? r.sourcePage, cardNumber: r.cardNumber, videoCode: r.videoCode,
+    static func binding(_ record: RecognitionRecord, to reel: String?) -> RecognitionRecord {
+        var fields = record.reviewRequiredFields ?? []
+        fields.removeAll { $0 == "cardNumber" }
+        if reel == nil { fields.append("cardNumber") }
+        // A combined clip name could otherwise recreate an unverified reel
+        // at the CSV boundary. A plain clip ordinal is safe to keep for review.
+        let video = reel == nil && record.videoCode?.wholeMatch(of: /C[0-9]{3}/) == nil ? nil : record.videoCode
+        return copy(record, card: .some(reel), video: .some(video),
+                    reviewRequired: .some(fields.isEmpty ? nil : fields))
+    }
+
+    private static func copy(_ r: RecognitionRecord, id: String? = nil, sourcePage: Int? = nil, card: String?? = nil, video: String?? = nil, scene: String?? = nil, shot: String?? = nil, take: String?? = nil, status: TakeStatus?? = nil, confidence: RecognitionConfidence? = nil, reviewRequired: [String]?? = nil, takeCandidates: [String]?? = nil) -> RecognitionRecord {
+        .init(id: id ?? r.id, sourcePage: sourcePage ?? r.sourcePage, cardNumber: card ?? r.cardNumber, videoCode: video ?? r.videoCode,
               scene: scene ?? r.scene, shot: shot ?? r.shot, take: take ?? r.take, takeStatus: status ?? r.takeStatus,
               description: r.description, comments: r.comments, shotSize: r.shotSize, cameraPosition: r.cameraPosition,
-              confidence: confidence ?? r.confidence, reviewRequiredFields: reviewRequired ?? r.reviewRequiredFields)
+              confidence: confidence ?? r.confidence, reviewRequiredFields: reviewRequired ?? r.reviewRequiredFields, takeCandidates: takeCandidates ?? r.takeCandidates)
     }
 }

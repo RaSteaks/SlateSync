@@ -512,7 +512,7 @@ public struct WorkspaceView: View {
         case .csv:
             VStack(spacing: 0) {
                 ResolveCSVView(
-                    model: csv, recognition: recognition, workspace: workspace,
+                    model: csv, recognition: recognition, workspace: workspace, media: media,
                     onImport: { presentImport(.resolveCSV) },
                     onChooseMediaDirectory: { resume in
                         resumeDelivery = resume

@@ -1479,5 +1479,18 @@
   "项目分块入口无效": "Invalid project block manifest.",
   "待交付": "Awaiting delivery",
   "已交付": "Delivered",
-  "待交付 {0}": "{0} awaiting delivery"
+  "待交付 {0}": "{0} awaiting delivery",
+  "核对 Take": "Review Take",
+  "选择素材来源": "Choose source clip",
+  "原页": "Original page",
+  "当前工作表找不到已确认的来源，请核对源表或匹配文件名。": "The confirmed source is missing. Check the worksheet or match filename.",
+  "来源信息重复，暂时无法区分": "Identical source details; selection unavailable",
+  "核对原页后，将所选 Take 用于这 {0} 条识别记录。": "Check the original, then apply a Take to these {0} recognition records.",
+  "保留待核对": "Leave pending",
+  "采用 Take {0}": "Use Take {0}",
+  "校对此项…": "Review this issue…",
+  "{0} 需要指定素材来源": "Choose the source clip for {0}",
+  "{0} 的 Take 有多个读数：{1}": "{0} has competing Take readings: {1}",
+  "纵向机位子行或页顶卷号无法唯一对应，相关卷号已留空，请人工校对。": "Review the camera subrow and header reel. The reel is blank where the source could not be uniquely matched.",
+  "正在核对机位子行与卷号": "Verifying camera subrows and header reels"
 }

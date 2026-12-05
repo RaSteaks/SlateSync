@@ -1,4 +1,5 @@
 import SlateSyncDomain
+import SlateSyncWorkflow
 import Synchronization
 @testable import SlateSyncUI
 import XCTest
@@ -22,6 +23,59 @@ final class RecognitionStateRegressionTests: XCTestCase {
         }
         XCTAssertEqual(saved.first?.reviewRequiredFields, ["take"])
         XCTAssertEqual(model.resolveRecords.first?.reviewRequiredFields, ["take"])
+    }
+
+    func testConflictDecisionSurvivesReopenAndExportsOnlyChosenDay() async throws {
+        let model = RecognitionModel(service: RecognitionStateFake(), settings: RecognitionSettingsFake())
+        model.load(task: .init(editedRecords: [
+            .init(id: "one", sourcePage: 1, cardNumber: "A001", videoCode: "C001", scene: "3", shot: "2",
+                  reviewRequiredFields: ["take"], takeCandidates: ["01", "02"])
+        ]))
+        let csv = Data("File Name,Shoot Day,Scene,Shot,Take\nA001C001.mov,D1,,,\nA001C001.mov,D2,,,\n".utf8)
+        let engine = SM05WorkflowServices()
+        let pending = try await engine.previewMerge(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        let source = try XCTUnwrap(ResolveCSVView.diagnosticsRows(pending).first?.conflict?.sourceOptions?.last)
+        var saved: [PersistedRecognitionRecord] = []
+        model.selectSource(source, record: 0) { saved = $0 }
+        let take = try await engine.previewMerge(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        let decision = try XCTUnwrap(ResolveCSVView.diagnosticsRows(take).first?.conflict?.takeConflict)
+        XCTAssertEqual(decision.values, ["01", "02"])
+        model.confirmTake("02", conflict: decision) { saved = $0 }
+        let task = try JSONEncoder().encode(TaskData(editedRecords: saved))
+        model.load(task: try JSONDecoder().decode(TaskData.self, from: task))
+        let artifact = try await engine.mergeAndEncode(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        let table = try await ResolveCSVEngine().decode(artifact.data)
+        XCTAssertEqual(table.rows, [["A001C001.mov", "D1", "", "", ""], ["A001C001.mov", "D2", "003", "02", "02"]])
+        XCTAssertEqual(artifact.merge.statuses[0]?.status, "matched")
+        XCTAssertEqual(model.resultTable.rows[0][8], "A001C001.mov")
+        model.receiveResult(.init(tableID: model.resultTableID, rowID: 0, columnID: 8, revision: 0, value: "")) { saved = $0 }
+        XCTAssertNil(saved.first?.sourceSelection)
+        let reopened = try await engine.previewMerge(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        XCTAssertEqual(reopened.statuses[0]?.sourceOptions?.count, 2)
+    }
+
+    func testTakeChoicesReconcileOnlyRecordsForTheSameMaterial() async throws {
+        let model = RecognitionModel(service: RecognitionStateFake(), settings: RecognitionSettingsFake())
+        model.load(task: .init(editedRecords: [
+            .init(id: "a", sourcePage: 1, cardNumber: "A001", videoCode: "C001", scene: "7", shot: "2", take: "01"),
+            .init(id: "b", sourcePage: 2, cardNumber: "A001", videoCode: "C001", scene: "7", shot: "2", take: "1-2"),
+            .init(id: "c", cardNumber: "A001", videoCode: "C002", scene: "7", shot: "2", take: "04")
+        ]))
+        let csv = Data("File Name,Scene,Shot,Take\nA001C001.mov,,,\nA001C002.mov,,,\n".utf8)
+        let engine = SM05WorkflowServices()
+        let before = try await engine.mergeAndEncode(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        XCTAssertEqual(before.merge.table.rows[0].last, "")
+        let issues = ResolveCSVView.diagnosticsRows(before.merge).compactMap(\.conflict)
+        XCTAssertEqual(issues.count, 1)
+        let conflict = try XCTUnwrap(issues.first?.takeConflict)
+        XCTAssertEqual(conflict.values, ["01", "1-2"])
+        var saved: [PersistedRecognitionRecord] = []
+        model.confirmTake("1-2", conflict: conflict) { saved = $0 }
+        XCTAssertEqual(saved.map(\.take), ["1-2", "1-2", "04"])
+        XCTAssertEqual(saved.compactMap(\.sourcePage), [1, 2])
+        let after = try await engine.mergeAndEncode(source: csv, records: model.resolveRecords, preserveTemplate: true)
+        XCTAssertEqual(after.merge.table.rows.map(\.last), ["1-2", "04"])
+        XCTAssertFalse(after.merge.unresolvedStatuses.contains { $0.status == "conflict" })
     }
 
     private func startRecognition(_ model: RecognitionModel, taskID: String? = nil) {

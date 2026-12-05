@@ -14,6 +14,7 @@ public struct MediaOCRArtifact: Sendable {
     public let stageDurationsMs: [String: Int]
     public let observation: ScenarioObservationInput
     public let optimization: RecognitionMediaContext?
+    public let verticalCameraPages: [Int: VerticalCameraReference]
 }
 
 /// Prepares OCR-quality evidence before independently fitting transfer images.
@@ -99,6 +100,13 @@ public actor MediaOCRWorkflow {
             let sourceDigests = Dictionary(uniqueKeysWithValues: ocrDocument.pages.map { page in
                 (page.pageNumber, "page:\(page.pageNumber):" + SHA256.hash(data: page.views[0].image.jpeg).map { String(format: "%02x", $0) }.joined())
             })
+            var verticalPages: [Int: VerticalCameraReference] = [:]
+            for evidence in outcome.result?.pages ?? [] {
+                guard let full = evidence.views.first(where: { $0.viewType == .full }),
+                      let page = ocrDocument.pages.first(where: { $0.pageNumber == evidence.pageNumber }),
+                      let image = page.views.first?.image else { continue }
+                verticalPages[evidence.pageNumber] = try VerticalCameraIndex.make(full: image, evidence: full, operation: operation)
+            }
             let artifact = MediaOCRArtifact(document: selected, outcome: outcome, selection: selection, summary: await ocr.summary(outcome),
                 evidence: (outcome.result?.pages ?? []).map { OCREvidenceFormatter.format($0, engine: outcome.result?.engine.rawValue ?? "local") },
                 coreEvidence: (outcome.result?.pages ?? []).map { OCREvidenceFormatter.format($0, engine: outcome.result?.engine.rawValue ?? "local", core: true) },
@@ -106,7 +114,7 @@ public actor MediaOCRWorkflow {
                 stageDurationsMs: context?.source != nil ? ["prepareOCR": Int((recognizedAt - started) * 1000),
                     "transfer": Int((ProcessInfo.processInfo.systemUptime - recognizedAt) * 1000)] : ["prepare": Int((preparedAt - started) * 1000), "ocr": Int((recognizedAt - preparedAt) * 1000),
                                    "transfer": Int((ProcessInfo.processInfo.systemUptime - recognizedAt) * 1000)],
-                observation: ScenarioOCRAdapter.observation(filename: selected.filename, outcome: outcome), optimization: context)
+                observation: ScenarioOCRAdapter.observation(filename: selected.filename, outcome: outcome), optimization: context, verticalCameraPages: verticalPages)
             try operation.check()
             if let consume { try await consume(artifact, operation) }
             try operation.check()

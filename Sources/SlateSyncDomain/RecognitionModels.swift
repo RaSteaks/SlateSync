@@ -4,6 +4,7 @@ public enum RecognitionStage: String, Codable, Hashable, Sendable {
     case primary
     case audit
     case review
+    case cameraInventory = "camera-inventory"
 }
 
 /// Provider-only image bytes. Project media enters through PreparedImage,
@@ -43,6 +44,20 @@ public struct RecognitionReviewImages: Sendable {
     }
 }
 
+/// Page-local images and ink hints for checking reel ownership independently.
+public struct VerticalCameraReference: Sendable {
+    public let image: PreparedImage
+    public let groupCount: Int
+    public let inkedCells: [String]
+    public let header: PreparedImage?
+    public init(image: PreparedImage, groupCount: Int, inkedCells: [String] = [], header: PreparedImage? = nil) {
+        self.image = image
+        self.groupCount = groupCount
+        self.inkedCells = inkedCells
+        self.header = header
+    }
+}
+
 public struct RecognitionPageInput: Sendable {
     public typealias ReviewImageProvider = @Sendable ([RecognitionRecord]) async throws -> RecognitionReviewImages
     public let pageNumber: Int
@@ -54,6 +69,7 @@ public struct RecognitionPageInput: Sendable {
     /// inherit a primary answer or use this as proof of page completeness.
     public let layoutInstruction: String
     public let optimizationIdentity: String
+    public let verticalCamera: VerticalCameraReference?
     public let reviewImageProvider: ReviewImageProvider?
 
     public init(
@@ -64,6 +80,7 @@ public struct RecognitionPageInput: Sendable {
         scenarioInstruction: String = "",
         layoutInstruction: String = "",
         optimizationIdentity: String = "",
+        verticalCamera: VerticalCameraReference? = nil,
         reviewImageProvider: ReviewImageProvider? = nil
     ) {
         self.pageNumber = pageNumber
@@ -73,6 +90,7 @@ public struct RecognitionPageInput: Sendable {
         self.scenarioInstruction = scenarioInstruction
         self.layoutInstruction = layoutInstruction
         self.optimizationIdentity = optimizationIdentity
+        self.verticalCamera = verticalCamera
         self.reviewImageProvider = reviewImageProvider
     }
 }

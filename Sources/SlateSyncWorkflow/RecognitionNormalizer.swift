@@ -34,7 +34,7 @@ public enum RecognitionNormalizer {
                 videoCode: normalizeVideo(string(fields["videoCode"])),
                 scene: normalizeScene(string(fields["scene"]), width: 3),
                 shot: normalizeNumber(string(fields["shot"]), width: 2),
-                take: normalizeNumber(string(fields["take"]), width: 2),
+                take: normalizeTake(string(fields["take"]), width: 2),
                 takeStatus: LegacyTakeStatusAdapter.status(
                     value: string(fields["takeStatus"]),
                     legacyGoodTake: boolean(fields["goodTake"])
@@ -102,10 +102,11 @@ public enum RecognitionNormalizer {
                 id: record.id, sourcePage: record.sourcePage,
                 cardNumber: normalizeCard(record.cardNumber), videoCode: normalizeVideo(record.videoCode),
                 scene: normalizeScene(record.scene, width: sceneWidth),
-                shot: normalizeNumber(record.shot, width: shotWidth), take: normalizeNumber(record.take, width: takeWidth),
+                shot: normalizeNumber(record.shot, width: shotWidth), take: normalizeTake(record.take, width: takeWidth),
                 takeStatus: record.takeStatus, description: record.description, comments: record.comments,
                 shotSize: record.shotSize, cameraPosition: record.cameraPosition,
-                confidence: record.confidence, reviewRequiredFields: record.reviewRequiredFields
+                confidence: record.confidence, reviewRequiredFields: record.reviewRequiredFields,
+                takeCandidates: record.takeCandidates
             )
         }, warnings: sheet.warnings)
     }
@@ -166,6 +167,10 @@ public enum RecognitionNormalizer {
         guard !parts.isEmpty else { return nil }
         if parts.count > 1 || parts[0].contains(where: \.isLetter) { return parts.joined(separator: " / ") }
         return String(repeating: "0", count: max(0, width - parts[0].count)) + parts[0]
+    }
+
+    private static func normalizeTake(_ value: String?, width: Int) -> String? {
+        ResolveCSVNormalization.compoundTake(value) ?? normalizeNumber(value, width: width)
     }
 
     public static func normalizeNumber(_ value: String?, width: Int) -> String? {

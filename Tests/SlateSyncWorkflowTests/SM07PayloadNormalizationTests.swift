@@ -9,6 +9,35 @@ import XCTest
     private func provider(_ transport: ProviderTransport = .responses, id: String = "openai") -> ProviderDescriptor { .init(id: id, label: id, origin: .builtin, providerKind: ProviderKind(id: id), baseURL: URL(string: "https://example.com/v1")!, transport: transport, jsonMode: .jsonSchema, credentialRequired: true) }
     private func model(mode: ProviderJSONMode = .jsonSchema) -> ResolvedModel { .init(publicID: "public", apiID: "physical", providerID: "openai", label: "model", imageDetail: .original, jsonMode: mode) }
 
+    func testVerticalCellsBindOnlyToTheirOwnHeaderReel() async throws {
+        let evidence = #"{"cameraRolls":{"A":["C011","A023","A024"],"B":[],"C":[],"D":["D002"]},"cells":[{"sourceCell":"1D","videoCode":"C0014"},{"sourceCell":"2A","videoCode":"A005","explicitRoll":"A024"},{"sourceCell":"2C","videoCode":"C014"},{"sourceCell":"3A","videoCode":"C006"},{"sourceCell":"3B","videoCode":"C008"},{"sourceCell":"9D","videoCode":"C007"}]}"#
+        let inventory = try VerticalCameraInventory(text: evidence, groups: 3)
+        let input = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"records":[{"cardNumber":"D002","videoCode":"C014","scene":"18","shot":"2","take":"3"},{"cardNumber":"D002","videoCode":"C005"},{"cardNumber":"D002","videoCode":"C014","scene":"18","shot":"3","take":"3"},{"cardNumber":"A023","videoCode":"C006"},{"videoCode":"C011C008"},{"cardNumber":"D002","videoCode":"C007"}]}"#.utf8))
+        let primary = try RecognitionNormalizer.normalize(input, pageNumber: 1)
+        let reels = inventory.bindings(for: primary.records)
+        XCTAssertEqual(reels, ["D002", "A024", "C011", nil, nil, nil])
+        let sheet = RecognitionPostprocessor.mergePages([(1, primary)], accuracy: .standard, formats: .init(), verifiedCameras: [1: reels])
+        let original = RecognitionPostprocessor.mergePages([(1, primary)], accuracy: .standard, formats: .init())
+        XCTAssertEqual(sheet.records.map { [$0.scene, $0.shot, $0.take] }, original.records.map { [$0.scene, $0.shot, $0.take] })
+        XCTAssertNil(sheet.records[4].videoCode, "An embedded reel must not bypass a missing verified source")
+        XCTAssertTrue(sheet.records.suffix(3).allSatisfy { $0.reviewRequiredFields?.contains("cardNumber") == true })
+        let rows = sheet.records.map { ResolveSlateRecord(cardNumber: $0.cardNumber, videoCode: $0.videoCode,
+                                                          scene: $0.scene, shot: $0.shot, take: $0.take) }
+        let source = Data("File Name,Scene,Shot,Take\nC011C014.mov,,,\nD002C014.mov,,,\nC011C008.mov,,,\n".utf8)
+        let export = try await SM05WorkflowServices().mergeAndEncode(source: source, records: rows, preserveTemplate: true)
+        XCTAssertEqual(export.merge.table.rows.map { Array($0.suffix(3)) },
+                       [["018","03","03"], ["018","02","03"], ["","",""]])
+
+        let adjacent = try VerticalCameraInventory(text: #"{"cameraRolls":{"A":["A023"],"C":["C018"]},"cells":[{"sourceCell":"1C","videoCode":"C014"},{"sourceCell":"2A","videoCode":"C014"}]}"#, groups: 2)
+        XCTAssertEqual(adjacent.bindings(for: [primary.records[0],primary.records[2]]), [nil,nil])
+        let paired = try VerticalCameraInventory(text: #"{"cameraRolls":{"A":["A023"],"C":["C018"]},"cells":[{"sourceCell":"1C","videoCode":"C014"},{"sourceCell":"1A","videoCode":"C014"}]}"#, groups: 2)
+        let existing = ["C018","A023"].map { RecognitionRecord(id: $0, cardNumber: $0, videoCode: "C014",
+                                                                scene: "018", shot: "02", take: "01", confidence: .high) }
+        XCTAssertEqual(paired.bindings(for: existing), ["C018","A023"], "Keep independently corroborated identities in either order")
+        XCTAssertEqual(paired.bindings(for: [existing[0],existing[0]]), [nil,nil], "Never assign the remaining reel by elimination")
+        XCTAssertEqual(adjacent.bindings(for: existing), [nil,nil], "Equal sets spanning distinct physical groups are ambiguous")
+    }
+
     func testPRM01PRM02PRM03PRM04PromptOrderAndSchemas() throws {
         let prompt = RecognitionPrompts.compose(base: "SYSTEM", customPrompt: "  中文😀  ", slateCSV: [.init(materialKey: "A:1:2", scene: "001", shot: "02", take: "03", comments: .passed)], fieldFormats: .init(scene: "XXXX", shot: "X", take: "XXXXXX"), comments: .init(goodTake: "GOOD", holdTake: "KEEP"), scenarioInstruction: "\n\nSCENARIO")
         let ordered = ["SYSTEM", "项目背景补充", "中文😀", "素材=A:1:2", "输出位宽配置", "Resolve Comments", "SCENARIO"]

@@ -28,6 +28,33 @@ final class ResolveCSVMergerTests: XCTestCase {
         XCTAssertEqual(ambiguous.table.rows, rows)
         XCTAssertEqual(ambiguous.statuses.first??.rowIndexes, [0, 1])
         XCTAssertGreaterThan(ambiguous.reviewIssueCount, 0)
+        let choices = try XCTUnwrap(ambiguous.statuses[0]?.sourceOptions)
+        XCTAssertEqual(choices.map(\.identity.path), ["/D1/A001C001.mov", "/D2/A001C001.mov"])
+        var chosen = record
+        chosen.sourceSelection = choices[1].identity
+        let reordered = ResolveCSVTable(headers: source.headers, rows: rows.reversed(), format: .init())
+        let selected = try await merger.merge(source: reordered, records: [chosen, record], preserveTemplate: true)
+        XCTAssertEqual(selected.table.rows[0][2...4], ["007", "02", "01"])
+        XCTAssertEqual(selected.table.rows[1], rows[0])
+        XCTAssertEqual(selected.statuses[1]?.sourceOptions?.count, 2, "The remaining day requires its own choice")
+        let replaced = try await merger.merge(source: .init(headers: source.headers, rows: [rows[0]], format: .init()),
+                                              records: [chosen], preserveTemplate: true)
+        XCTAssertEqual(replaced.table.rows, [rows[0]], "A missing selected source cannot silently migrate")
+        let dates = ResolveCSVTable(headers: ["File Name", "Shoot Day", "Start TC", "Scene", "Shot", "Take"], rows: [
+            ["A001C001.mov", "D1", "00:00:01:00", "", "", ""], ["A001C001.mov", "D2", "00:00:03:00", "", "", ""]], format: .init())
+        let pending = try await merger.merge(source: dates, records: [record], preserveTemplate: true)
+        chosen.sourceSelection = try XCTUnwrap(pending.statuses[0]?.sourceOptions?.last?.identity)
+        let dated = try await merger.merge(source: dates, records: [chosen], preserveTemplate: true)
+        XCTAssertEqual(dated.table.rows[0], dates.rows[0])
+        XCTAssertEqual(dated.table.rows[1], ["A001C001.mov", "D2", "00:00:03:00", "007", "02", "01"])
+        let names = ResolveCSVTable(headers: ["File Name", "Scene", "Shot", "Take"], rows: [
+            ["A001C001_260812_cam.mov", "", "", ""], ["A001C001_20260826_cam.mov", "", "", ""]], format: .init())
+        let nameOnly = try await merger.merge(source: names, records: [record], preserveTemplate: true)
+        XCTAssertEqual(nameOnly.table.rows, names.rows)
+        XCTAssertEqual(nameOnly.statuses[0]?.sourceOptions?.map(\.identity.day), ["26-08-12", "26-08-26"])
+        chosen.sourceSelection = try XCTUnwrap(nameOnly.statuses[0]?.sourceOptions?.last?.identity)
+        let datedName = try await merger.merge(source: names, records: [chosen], preserveTemplate: true)
+        XCTAssertEqual(datedName.table.rows, [names.rows[0], ["A001C001_20260826_cam.mov", "007", "02", "01"]])
         record.sourceFileName = "/D2/A001C001.mov"
         record.cameraFps = "48"; record.shootDay = "2026-11-21"
         let linked = try await merger.merge(source: source, records: [record], preserveTemplate: true)

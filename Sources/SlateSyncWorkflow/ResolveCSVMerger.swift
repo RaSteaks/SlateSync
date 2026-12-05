@@ -43,18 +43,11 @@ public actor ResolveCSVMerger {
         guard ResolveHeaders.hasIdentifier(columns) else { throw SlateSyncError(code: "CSV_COLUMNS", message: "CSV 缺少素材标识列") }
         var warnings: [String] = []
         var addedColumns: [String] = []
-        // Electron emits sidecar conflicts before missing-column and row-identity
-        // warnings because it builds this index before resolving target columns.
-        var localMetadata = metadata
-        for record in records where record.cameraFps != nil || record.shootDay != nil {
-            let key = Self.recordKey(record)
-            if !key.isEmpty {
-                localMetadata.append(.init(materialKey: key, sensorFps: record.cameraFps, shootDay: record.shootDay))
-            }
+        let baseKeys = records.map(Self.recordKey)
+        let hasMetadata = !metadata.isEmpty || records.indices.contains {
+            !baseKeys[$0].isEmpty && (records[$0].cameraFps != nil || records[$0].shootDay != nil)
         }
-        let metadataIndex = Self.buildMetadataIndex(localMetadata, warnings: &warnings)
-
-        let required: [(WritableKeyPath<ResolveColumnIndexes, Int>, String)] = localMetadata.isEmpty
+        let required: [(WritableKeyPath<ResolveColumnIndexes, Int>, String)] = !hasMetadata
             ? [(\.shot, "Shot"), (\.scene, "Scene"), (\.take, "Take"), (\.comments, "Comments")]
             : [(\.shot, "Shot"), (\.scene, "Scene"), (\.take, "Take"), (\.comments, "Comments"), (\.cameraFPS, "Camera FPS"), (\.shootDay, "Shoot Day")]
         for (path, header) in required where columns[keyPath: path] < 0 {
@@ -95,6 +88,11 @@ public actor ResolveCSVMerger {
                     return (name.replacingOccurrences(of: "\\", with: "/") as NSString).deletingLastPathComponent
                 })
                 if paths.count > 1 { return true }
+                // Camera exports can omit every locator except the basename,
+                // e.g. H001C0001_260812_… and H001C0001_260826_….
+                // Ordinary copy/proxy suffixes are not evidence of another day.
+                let dates = Set(indexes.compactMap { Self.cameraFilenameDay(rows[$0][column]) })
+                if dates.count > 1 { return true }
             }
             for column in disambiguators {
                 let values = Set(indexes.map { ResolveCSVNormalization.clean(rows[$0][column]) }.filter { !$0.isEmpty })
@@ -105,7 +103,7 @@ public actor ResolveCSVMerger {
         var ambiguousKeys = Set(rowIndex.keys.filter { conflicts(rowIndex[$0] ?? []) })
         // Explicit names/paths are used only for records without a usable
         // camera key, or a full path deliberately assigned by the operator.
-        let namedKeys = Set(records.map(Self.recordKey).filter { $0.hasPrefix("file:") })
+        let namedKeys = Set(baseKeys.filter { $0.hasPrefix("file:") })
         if !namedKeys.isEmpty {
             let identityFields = columns.filePath + columns.fileName + columns.clipName
             for (index, row) in rows.enumerated() {
@@ -132,10 +130,48 @@ public actor ResolveCSVMerger {
             // key appear safe by elimination. Keep the original collisions.
             for name in namedKeys where conflicts(rowIndex[name] ?? []) { ambiguousKeys.insert(name) }
         }
+        // Bind a human choice against the original identities before sidecars
+        // or slate values change the worksheet. An old decision that no longer
+        // identifies one row remains pending, even if only one other clip is left.
+        var keys = baseKeys
+        let selectedKeys = records.indices.compactMap { records[$0].sourceSelection == nil ? nil : baseKeys[$0] }
+        var options: [String: [ResolveSourceOption]] = [:]
+        for key in ambiguousKeys.union(selectedKeys) {
+            let indexes = rowIndex[key] ?? []
+            let identities = indexes.map { Self.sourceIdentity(rows[$0], columns: columns) }
+            let counts = identities.reduce(into: [ResolveSourceIdentity: Int]()) { $0[$1, default: 0] += 1 }
+            options[key] = zip(indexes, identities).map { .init(row: $0, identity: $1, selectable: counts[$1] == 1) }
+        }
+        for (index, record) in records.enumerated() {
+            guard let selection = record.sourceSelection else { continue }
+            let key = baseKeys[index]
+            guard let choices = options[key],
+                  let chosen = choices.first(where: { $0.selectable && $0.identity == selection }) else {
+                keys[index] = ""
+                continue
+            }
+            guard choices.count > 1 || ambiguousKeys.contains(key) else { continue }
+            let selectedKey = "selected:" + String(chosen.row)
+            keys[index] = selectedKey
+            if rowKeys[chosen.row] != selectedKey {
+                rowIndex[key]?.removeAll { $0 == chosen.row }
+                if rowIndex[key]?.isEmpty == true { rowIndex.removeValue(forKey: key) }
+                rowKeys[chosen.row] = selectedKey
+                rowIndex[selectedKey] = [chosen.row]
+            }
+            ambiguousKeys.insert(key)
+        }
+        var localMetadata = metadata
+        for (index, record) in records.enumerated() where !keys[index].isEmpty && (record.cameraFps != nil || record.shootDay != nil) {
+            localMetadata.append(.init(materialKey: keys[index], sensorFps: record.cameraFps, shootDay: record.shootDay))
+        }
+        // Preserve the established order of source metadata and identity diagnostics.
+        var metadataWarnings: [String] = []
+        let metadataIndex = Self.buildMetadataIndex(localMetadata, warnings: &metadataWarnings)
+        warnings.insert(contentsOf: metadataWarnings, at: 0)
         var recognizedKeys = Set<String>()
         var recognizedKeyOrder: [String] = []
-        for record in records {
-            let key = Self.recordKey(record)
+        for key in keys {
             if !key.isEmpty, recognizedKeys.insert(key).inserted { recognizedKeyOrder.append(key) }
         }
         var fpsRows = Set<Int>()
@@ -189,8 +225,18 @@ public actor ResolveCSVMerger {
 
         for (index, record) in records.enumerated() {
             if index.isMultiple(of: 256) { try Task.checkCancellation() }
-            let key = Self.recordKey(record)
-            let fileName = key.hasPrefix("file:") ? String(key.dropFirst(5)) : ResolveCSVNormalization.materialPrefix(cardNumber: record.cardNumber, videoCode: record.videoCode)
+            let key = keys[index]
+            let baseKey = baseKeys[index]
+            let fileName = baseKey.hasPrefix("file:") ? String(baseKey.dropFirst(5)) : ResolveCSVNormalization.materialPrefix(cardNumber: record.cardNumber, videoCode: record.videoCode)
+            // Resolve identity before comparing Take values: records on two
+            // different shooting days can legitimately have different Takes.
+            if ambiguousKeys.contains(key) || (key.isEmpty && record.sourceSelection != nil) {
+                let choices = options[baseKey] ?? []
+                statuses[index] = .init(recordIndex: index, status: "conflict", fileName: fileName,
+                    rowIndexes: choices.map(\.row), sourceOptions: choices)
+                if let fileName { warnings.append("\(fileName) 对应多个来源、时码或拍摄日，已停止自动回填。请在对应素材行人工填写。") }
+                continue
+            }
             guard !key.isEmpty, let fileName else {
                 statuses[index] = ResolveRecordStatus(recordIndex: index, status: "missing-key")
                 warnings.append("第 \(index + 1) 条缺少卷号、视频码不是 C0XX 格式，或卷号与视频码内的素材标识冲突，不会写入 CSV。")
@@ -216,11 +262,21 @@ public actor ResolveCSVMerger {
             guard let group = groups[key], let first = group.first else { continue }
             // A partial row can still contradict a complete row. Inspect all
             // available evidence before choosing any exportable candidate.
-            let conflicting = [\Candidate.scene, \.shot, \.take].contains { field in
+            let takeValues = Set(group.flatMap { candidate in
+                (records[candidate.recordIndex].takeCandidates ?? []).map { ResolveCSVNormalization.normalizeTake($0, format: fieldFormats.take) } + [candidate.take]
+            }.filter { !$0.isEmpty })
+            let otherConflict = [\Candidate.scene, \.shot].contains { field in
                 Set(group.map { $0[keyPath: field] }.filter { !$0.isEmpty }).count > 1
             } || Set(group.map(\.status)).count > 1
-            guard !conflicting else {
-                for candidate in group { statuses[candidate.recordIndex] = ResolveRecordStatus(recordIndex: candidate.recordIndex, status: "conflict", fileName: candidate.fileName) }
+            guard !otherConflict, takeValues.count <= 1 else {
+                // Confirming the Take alone must leave independent Shot or
+                // status disagreements visible on the following merge.
+                let takeConflict = takeValues.count > 1
+                    ? ResolveTakeConflict(records: group.map(\.recordIndex), values: takeValues.sorted()) : nil
+                for candidate in group {
+                    statuses[candidate.recordIndex] = .init(recordIndex: candidate.recordIndex, status: "conflict",
+                        fileName: candidate.fileName, rowIndexes: rowIndex[key], takeConflict: takeConflict)
+                }
                 warnings.append("\(first.fileName) 在识别结果中出现了互相冲突的场、镜、次或条次状态，这些场记字段已停止写入，请人工校对；有效的 Camera FPS 和 Shoot Day 仍会独立回填。")
                 continue
             }
@@ -234,11 +290,6 @@ public actor ResolveCSVMerger {
             guard let matchedRows = rowIndex[key], !matchedRows.isEmpty else {
                 statuses[primary.recordIndex] = ResolveRecordStatus(recordIndex: primary.recordIndex, status: "unmatched", fileName: primary.fileName)
                 warnings.append("\(primary.fileName) 未在 Resolve CSV 的卷名或文件名中找到，不会新增虚构素材行。")
-                continue
-            }
-            if ambiguousKeys.contains(key) {
-                statuses[primary.recordIndex] = .init(recordIndex: primary.recordIndex, status: "conflict", fileName: primary.fileName, rowIndexes: matchedRows)
-                warnings.append("\(primary.fileName) 对应多个来源、时码或拍摄日，已停止自动回填。请在对应素材行人工填写。")
                 continue
             }
             var fileNames: [String] = []
@@ -366,6 +417,29 @@ public actor ResolveCSVMerger {
         excluding knownAnomalyKeys: Set<String> = []
     ) throws -> [SlateSequenceAnomaly] {
         try SequenceAnomalyDetector.detect(records.map(SequenceAnomalyDetector.Input.init), excluding: knownAnomalyKeys)
+    }
+
+    private static func cameraFilenameDay(_ name: String) -> String? {
+        let filename = (matchName(name) as NSString).lastPathComponent
+        let parts = (filename as NSString).deletingPathExtension.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count >= 2, [6, 8].contains(parts[1].count),
+              parts[1].utf8.allSatisfy({ (48...57).contains($0) }),
+              !ResolveCSVNormalization.extractCombinedMaterialKey(String(parts[0])).isEmpty else { return nil }
+        let day = ResolveCSVNormalization.normalizeShootDay(String(parts[1]))
+        return day.isEmpty ? nil : day
+    }
+
+    private static func sourceIdentity(_ row: [String], columns: ResolveColumnIndexes) -> ResolveSourceIdentity {
+        func first(_ indexes: [Int]) -> String {
+            for index in indexes where !row[index].isEmpty { return matchName(row[index]) }
+            return ""
+        }
+        let file = first(columns.fileName + columns.clipName)
+        let directory = first(columns.clipDirectory)
+        let fullPath = first(columns.filePath)
+        let path = fullPath.isEmpty && !directory.isEmpty ? (directory as NSString).appendingPathComponent(file) : fullPath
+        let day = columns.shootDay >= 0 ? ResolveCSVNormalization.clean(row[columns.shootDay]) : ""
+        return .init(file: file, path: path, day: day.isEmpty ? cameraFilenameDay(file) ?? "" : day, startTC: first(columns.startTC))
     }
 
     private static func matchName(_ name: String) -> String {

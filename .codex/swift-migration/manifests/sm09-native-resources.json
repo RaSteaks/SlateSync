@@ -24,8 +24,8 @@
     {
       "role": "english-localization",
       "source": "Sources/SlateSyncUI/Resources/English.json",
-      "bytes": 126683,
-      "sha256": "3e7ac144db83c1cd646ea8eb74a07d7a12559a3e212193502fa6cd5f65fabae6"
+      "bytes": 127759,
+      "sha256": "4a95743205793e4bba93882a1770b0fa8df1bdb06b4d61dcfa8d05cdef29af8d"
     },
     {
       "role": "app-icon-image",

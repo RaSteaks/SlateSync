@@ -24,6 +24,8 @@ public struct RecognitionPagePipeline: Sendable {
         public let pageNumber: Int
         public let result: RecognitionSheet
         public let responses: [RecognitionStageResponse]
+        // Optional for checkpoints created before physical camera verification.
+        public var verifiedCameras: [String?]? = nil
     }
 
     private let client: ProviderRecognitionClient
@@ -103,6 +105,7 @@ public struct RecognitionPagePipeline: Sendable {
                                 completedBeforePage: completedSnapshot
                             )
                         } else {
+                            var cameraCheck: CameraVerification?
                             result = try await recognizePageAttempt(
                                 page, count: pages.count, provider: provider, model: model,
                                 accuracy: accuracy, prompts: prompts,
@@ -110,7 +113,7 @@ public struct RecognitionPagePipeline: Sendable {
                                 maximumTimeoutRetries: maximumTimeoutRetries,
                                 maximumRequestBytes: maximumRequestBytes,
                                 filename: filename, client: client, progress: progress,
-                                completedBeforePage: completedSnapshot
+                                completedBeforePage: completedSnapshot, cameraCheck: &cameraCheck
                             )
                         }
                         try Task.checkCancellation()
@@ -128,7 +131,7 @@ public struct RecognitionPagePipeline: Sendable {
                         // earlier launches even if this retry stops before they
                         // are replayed. Raw model response text is not retained.
                         durablePages[result.pageNumber] = PageOutput(route: result.route, pageNumber: result.pageNumber, result: result.result,
-                            responses: result.responses.map { .init(text: "", usage: $0.usage, responseID: $0.responseID, model: $0.model, formatMode: $0.formatMode) })
+                            responses: result.responses.map { .init(text: "", usage: $0.usage, responseID: $0.responseID, model: $0.model, formatMode: $0.formatMode) }, verifiedCameras: result.verifiedCameras)
                         try await saveCheckpoint(.init(key: recoveryKey, pages: durablePages.values.sorted { $0.pageNumber < $1.pageNumber }))
                     }
                     let percent = Int((35 + Double(completed) / Double(pages.count) * 60).rounded())
@@ -139,7 +142,11 @@ public struct RecognitionPagePipeline: Sendable {
         } catch is CancellationError { throw RecognitionFailure.canceled }
         catch let error as SlateSyncError { throw error }
         let pagesOut = outputs.compactMap { $0 }
-        let merged = RecognitionPostprocessor.mergePages(pagesOut.map { ($0.pageNumber, $0.result) }, accuracy: accuracy, formats: formats)
+        let verified = Dictionary(uniqueKeysWithValues: pagesOut.compactMap { page in
+            page.verifiedCameras.map { (page.pageNumber, $0) }
+        })
+        let merged = RecognitionPostprocessor.mergePages(pagesOut.map { ($0.pageNumber, $0.result) },
+                                                          accuracy: accuracy, formats: formats, verifiedCameras: verified)
         let responses = pagesOut.flatMap(\.responses)
         if let recoveryCache, let recoveryKey { await recoveryCache.clear(key: recoveryKey) }
         return Output(result: merged, usage: RecognitionNormalizer.aggregateUsage(responses.map(\.usage)), stageCount: responses.count, pages: pagesOut)
@@ -166,6 +173,16 @@ public struct RecognitionPagePipeline: Sendable {
         append(try encoder.encode(accuracy)); append(try encoder.encode(formats))
         for page in pages {
             append(try encoder.encode([String(page.pageNumber), page.fullOCREvidence, page.coreOCREvidence, page.scenarioInstruction, page.layoutInstruction, page.optimizationIdentity]))
+            if let vertical = page.verticalCamera {
+                // Checkpoints contain resolved reels, so a binding-policy
+                // revision must invalidate them even when crop pixels match.
+                append(Data("camera-inventory-v2:\(vertical.groupCount)".utf8))
+                if let header = vertical.header { append(header.jpeg) }
+                append(vertical.image.jpeg)
+                append(Data(VerticalCameraInventory.instruction(vertical.inkedCells).utf8))
+                append(Data(VerticalCameraInventory.system.utf8))
+                append(try encoder.encode(VerticalCameraInventory.schema))
+            }
             for view in page.views { append(view.image.jpeg) }
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
@@ -189,6 +206,9 @@ public struct RecognitionPagePipeline: Sendable {
     ) async throws -> PageOutput {
         var attempted = Set<ProviderModelSelection>()
         var lastError: SlateSyncError?
+        // A later review-stage failover can reuse the one physical check for
+        // this page, including an unavailable result, without another charge.
+        var cameraCheck: CameraVerification?
         for candidate in candidates {
             try Task.checkCancellation()
             guard !attempted.contains(candidate),
@@ -219,7 +239,7 @@ public struct RecognitionPagePipeline: Sendable {
                     maximumTimeoutRetries: maximumTimeoutRetries,
                     maximumRequestBytes: maximumRequestBytes,
                     filename: filename, client: client, progress: progress,
-                    completedBeforePage: completedBeforePage
+                    completedBeforePage: completedBeforePage, cameraCheck: &cameraCheck
                 )
                 try Task.checkCancellation()
                 return result
@@ -256,17 +276,45 @@ public struct RecognitionPagePipeline: Sendable {
         filename: String,
         client: ProviderRecognitionClient,
         progress: ProgressSink?,
-        completedBeforePage: Int
+        completedBeforePage: Int, cameraCheck: inout CameraVerification?
     ) async throws -> PageOutput {
         let pageName = "\(filename) · 第 \(page.pageNumber)/\(count) 页"
         let percent = Int((35 + Double(completedBeforePage) / Double(count) * 60).rounded())
         do {
             progress?(.init(phase: "primary", completed: completedBeforePage, total: count, message: "正在主识别第 \(page.pageNumber)/\(count) 页", percent: percent, pageNumber: page.pageNumber))
             let primaryInstruction = [page.fullOCREvidence, page.layoutInstruction].filter { !$0.isEmpty }.joined(separator: "\n")
+            func verifyCamera() async throws -> CameraVerification? {
+                if let cameraCheck { return cameraCheck }
+                guard let vertical = page.verticalCamera else { return nil }
+                progress?(.init(phase: "camera-inventory", completed: completedBeforePage, total: count,
+                                message: "正在核对机位子行与卷号", percent: percent, pageNumber: page.pageNumber))
+                let request = RecognitionStageRequest(provider: provider, model: model, stage: .cameraInventory, filename: pageName,
+                    images: [vertical.header, vertical.image].compactMap { $0 }, systemPrompt: VerticalCameraInventory.system,
+                    userInstruction: VerticalCameraInventory.instruction(vertical.inkedCells), schema: VerticalCameraInventory.schema,
+                    timeoutMilliseconds: timeoutMilliseconds, maximumTimeoutRetries: 0, maximumRequestBytes: maximumRequestBytes)
+                var response: RecognitionStageResponse?
+                do {
+                    let value = try await client.recognize(request, allowFormatFallback: false)
+                    response = value
+                    cameraCheck = try CameraVerification(inventory: VerticalCameraInventory(text: value.text, groups: vertical.groupCount),
+                                                  response: value)
+                } catch {
+                    try Task.checkCancellation()
+                    if MediaFailure.isTerminal(error) { throw error }
+                    // Keep the main reading after a failed optional check, but
+                    // never publish an unverified material identity as a match.
+                    cameraCheck = CameraVerification(inventory: nil, response: response)
+                }
+                return cameraCheck
+            }
             let primaryRequest = request(page: page, stage: .primary, images: page.views.map(\.image), provider: provider, model: model, filename: pageName, prompt: prompts.primary, instruction: primaryInstruction, timeout: timeoutMilliseconds, retries: maximumTimeoutRetries, budget: maximumRequestBytes)
             if accuracy == .standard {
                 let (sheet, response) = try await Self.stage(primaryRequest, client: client, pageNumber: page.pageNumber)
-                return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber, result: sheet, responses: [response])
+                let check = sheet.records.isEmpty ? nil : try await verifyCamera()
+                let bindings = check?.bindings(sheet.records)
+                let annotated = Self.annotated(sheet, bindings: bindings)
+                return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber,
+                             result: annotated, responses: [response, check?.response].compactMap { $0 }, verifiedCameras: bindings)
             }
 
             progress?(.init(phase: "audit", completed: completedBeforePage, total: count, message: "正在独立查漏第 \(page.pageNumber)/\(count) 页", percent: percent, pageNumber: page.pageNumber))
@@ -279,9 +327,12 @@ public struct RecognitionPagePipeline: Sendable {
             async let primaryStage = Self.stage(primaryRequest, client: client, pageNumber: page.pageNumber)
             async let auditStage = Self.stage(auditRequest, client: client, pageNumber: page.pageNumber)
             let ((primary, first), (audit, second)) = try await (primaryStage, auditStage)
-            let combined = RecognitionPostprocessor.mergeHighAccuracy(primary, audit)
+            let check = primary.records.isEmpty && audit.records.isEmpty ? nil : try await verifyCamera()
+            // Bind each independent reading before comparing keys: otherwise
+            // two cameras can be collapsed as conflicting duplicates too early.
+            let combined = RecognitionPostprocessor.mergeHighAccuracy(check?.apply(primary) ?? primary, check?.apply(audit) ?? audit)
             guard !combined.conflicts.isEmpty || !combined.auditOnlyKeys.isEmpty else {
-                return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber, result: combined.result, responses: [first, second])
+                return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber, result: combined.result, responses: [first, second, check?.response].compactMap { $0 })
             }
 
             let targets = combined.conflicts.map { conflict in
@@ -299,13 +350,35 @@ public struct RecognitionPagePipeline: Sendable {
             let reviewInstruction = "只复核以下 \(targets.count) 个素材键；图中找不到的键不要输出：\n" + targets.joined(separator: "\n") + evidenceSuffix(reviewImages.evidence)
             let reviewRequest = request(page: page, stage: .review, images: reviewImages.images, provider: provider, model: model, filename: pageName + " · 冲突复核", prompt: prompts.review + referenceInstruction, instruction: reviewInstruction, timeout: timeoutMilliseconds, retries: maximumTimeoutRetries, budget: maximumRequestBytes)
             let (review, third) = try await Self.stage(reviewRequest, client: client, pageNumber: page.pageNumber)
-            let resolved = RecognitionPostprocessor.applyReview(combined, review: review)
+            let resolved = RecognitionPostprocessor.applyReview(combined, review: check?.apply(review) ?? review)
             let result = RecognitionSheet(sheetTitle: resolved.sheetTitle, records: resolved.records,
                 warnings: resolved.warnings + (reviewImages.warning.map { [$0] } ?? []))
-            return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber, result: result, responses: [first, second, third])
+            return .init(route: .init(providerID: provider.id, modelID: model.publicID), pageNumber: page.pageNumber, result: result, responses: [first, second, check?.response, third].compactMap { $0 })
         } catch is CancellationError { throw RecognitionFailure.canceled }
         catch let error as SlateSyncError { throw RecognitionFailure.page(error, page: page.pageNumber, count: count) }
         catch { throw RecognitionFailure.page(error, page: page.pageNumber, count: count) }
+    }
+
+    private struct CameraVerification {
+        let inventory: VerticalCameraInventory?
+        let response: RecognitionStageResponse?
+
+        func bindings(_ records: [RecognitionRecord]) -> [String?] {
+            inventory?.bindings(for: records) ?? Array(repeating: nil, count: records.count)
+        }
+
+        func apply(_ sheet: RecognitionSheet) -> RecognitionSheet {
+            let reels = bindings(sheet.records)
+            let verified = zip(sheet.records, reels).map { RecognitionPostprocessor.binding($0, to: $1) }
+            return RecognitionPagePipeline.annotated(.init(sheetTitle: sheet.sheetTitle, records: verified, warnings: sheet.warnings),
+                                                    bindings: reels)
+        }
+    }
+
+    private static func annotated(_ sheet: RecognitionSheet, bindings: [String?]?) -> RecognitionSheet {
+        guard bindings?.contains(nil) == true else { return sheet }
+        return .init(sheetTitle: sheet.sheetTitle, records: sheet.records,
+                     warnings: sheet.warnings + ["纵向机位子行或页顶卷号无法唯一对应，相关卷号已留空，请人工校对。"])
     }
 
     private nonisolated static func stage(

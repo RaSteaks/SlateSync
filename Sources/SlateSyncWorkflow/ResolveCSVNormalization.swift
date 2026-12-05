@@ -222,7 +222,16 @@ public enum ResolveCSVNormalization {
     }
 
     public static func normalizeTake(_ value: String?, format: String = "XX") -> String {
-        normalizeNumber(value, format: format, fallback: 2)
+        compoundTake(value) ?? normalizeNumber(value, format: format, fallback: 2)
+    }
+
+    /// Some camera reports subdivide a single slate Take (1-1, 1-2, …).
+    /// Its suffix distinguishes readings during reconciliation and delivery.
+    static func compoundTake(_ value: String?) -> String? {
+        guard let value, value.contains("-") || value.contains("－") else { return nil }
+        let cleaned = clean(value)
+        guard cleaned.wholeMatch(of: /[0-9]{1,6}-[0-9]{1,6}/) != nil else { return nil }
+        return cleaned
     }
 
     public static func canonicalComment(_ value: String?, comments: ResolveComments = .init()) -> String {
